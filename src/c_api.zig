@@ -239,7 +239,7 @@ export fn kzbb_status_string(code: c_int) [*:0]const u8 {
     };
 }
 
-export fn kzbb_version() [*:0]const u8 {
+pub export fn kzbb_version() [*:0]const u8 {
     return "0.0.1";
 }
 

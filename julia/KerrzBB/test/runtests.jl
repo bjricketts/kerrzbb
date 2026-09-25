@@ -40,3 +40,95 @@ end
     _, jac = kerrzbb_flux(EDGES; BASE..., options = FAST, free = (:a,))
     @test d ≈ jac[:, 1] rtol = 1e-12
 end
+
+# ---------------------------------------------------------------------------
+# Julia derivatives against the Zig Jacobian.
+#
+# `zig build julia-reference` (validation/julia_reference.zig) evaluates
+# `kerrbb.evaluate` in Zig, bypassing the C ABI, and writes the flux and the
+# full Jacobian for a few cases to test/zig_reference.jl. Here the same
+# spectra are differentiated with ForwardDiff through the SpectralFitting
+# model (K handled by SpectralFitting, the other parameters through the
+# binding's Dual path) and through the ccall wrapper. This checks parameter
+# order, units (inclination in degrees), the row-major/column-major
+# transposition, the normalisation K and the assembly of the Dual partials,
+# including ForwardDiff chunks that cover only some parameters.
+#
+# The reference file is regenerated here when `zig` is on the PATH, so both
+# sides come from the same machine and source. Otherwise the committed file
+# is used; results then agree to rounding differences between platforms.
+
+const REPO_ROOT = normpath(joinpath(@__DIR__, "..", "..", ".."))
+const REFERENCE_FILE = joinpath(@__DIR__, "zig_reference.jl")
+
+if get(ENV, "KERRZBB_SKIP_REGENERATE", "0") != "1" && Sys.which("zig") !== nothing
+    cd(REPO_ROOT) do
+        run(`zig build julia-reference -Doptimize=ReleaseSafe`)
+    end
+end
+isfile(REFERENCE_FILE) && include(REFERENCE_FILE)
+
+"Largest deviation, scaled column by column by the largest entry of `ref`."
+function column_deviation(A::AbstractMatrix, ref::AbstractMatrix)
+    scale = maximum(abs, ref; dims = 1)
+    maximum(abs.(A .- ref) ./ scale)
+end
+
+@testset "Julia derivatives match the Zig Jacobian" begin
+    if !@isdefined(ZIG_REFERENCE)
+        @warn "test/zig_reference.jl not found: run `zig build julia-reference` in $(REPO_ROOT)"
+        @test_skip false
+    else
+        ref = ZIG_REFERENCE
+        @test KerrzBB.version() == ref.version
+        @test ref.parameters == SpectralFitting.parameter_names(KerrzBBModel())
+        opts = KerrzBBOptions(; ref.options...)
+        # Bugs this guards against are O(1); the tolerance allows for rounding
+        # differences if the reference came from another platform.
+        rtol = 1e-8
+        for c in ref.cases
+            @testset "$(c.name)" begin
+                model = KerrzBBModel(; limb_darkening = c.limb_darkening,
+                                     returning_radiation = c.returning_radiation,
+                                     options = opts)
+                n_bins = length(c.edges) - 1
+                spectrum(p) = begin
+                    y = zeros(eltype(p), n_bins, 1)
+                    SpectralFitting.invokemodel!(y, c.edges, model, p)
+                    y[:, 1]
+                end
+
+                # Values, through SpectralFitting (K applied there).
+                @test maximum(abs.(spectrum(c.values) ./ c.flux .- 1)) < rtol
+
+                # Full Jacobian: all eight parameters in one Dual chunk.
+                J = ForwardDiff.jacobian(spectrum, c.values)
+                @test size(J) == size(c.jacobian)
+                dev = column_deviation(J, c.jacobian)
+                @test dev < rtol
+
+                # Chunks of three: each call sees only some parameters as active.
+                cfg = ForwardDiff.JacobianConfig(spectrum, c.values, ForwardDiff.Chunk{3}())
+                @test column_deviation(ForwardDiff.jacobian(spectrum, c.values, cfg), c.jacobian) < rtol
+
+                # Gradient of a scalar statistic, as a fit would use.
+                stat(p) = sum(abs2, log.(spectrum(p)))
+                grad_ref = vec(sum(2 .* log.(c.flux) ./ c.flux .* c.jacobian; dims = 1))
+                @test maximum(abs.(ForwardDiff.gradient(stat, c.values) .- grad_ref) ./ abs.(grad_ref)) < 1e-6
+
+                # ccall wrapper directly, Jacobian columns in PARAMETERS order.
+                p = c.values
+                flux, jac = kerrzbb_flux(c.edges; norm = p[1], eta = p[2], a = p[3], incl = p[4],
+                                         mass = p[5], mdot = p[6], distance = p[7], fcol = p[8],
+                                         limb_darkening = c.limb_darkening,
+                                         returning_radiation = c.returning_radiation,
+                                         options = opts,
+                                         free = (:eta, :a, :incl, :mass, :mdot, :distance, :fcol, :norm))
+                @test maximum(abs.(flux ./ c.flux .- 1)) < rtol
+                @test column_deviation(jac[:, [8, 1, 2, 3, 4, 5, 6, 7]], c.jacobian) < rtol
+
+                @info "Julia vs Zig" case = c.name max_column_deviation = dev
+            end
+        end
+    end
+end

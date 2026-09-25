@@ -76,7 +76,11 @@ above; the inclination derivative is per degree.
       julia> Pkg.develop(path = "/path/to/kerrzbb/julia/KerrzBB")
       julia> using KerrzBB   # finds ../../zig-out/lib, or set ENV["KERRZBB_LIBRARY"]
 
-  Run its tests with `Pkg.test("KerrzBB")`.
+  Run its tests with `Pkg.test("KerrzBB")`. They include a check that the
+  ForwardDiff derivatives through `KerrzBBModel` and `kerrzbb_flux` equal the
+  Jacobian from the Zig API, read from `test/zig_reference.jl`. That file is
+  regenerated with `zig build julia-reference` (automatically when `zig` is on
+  the PATH; set `KERRZBB_SKIP_REGENERATE=1` to use the committed copy).
 - **XSPEC**: `xspec/` holds a local model with the same parameters as kerrbb.
   The library is loaded at run time from `KERRZBB_LIBRARY`, and
   `KERRZBB_THREADS` sets the threads per evaluation:
