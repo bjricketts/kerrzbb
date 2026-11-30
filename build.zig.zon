@@ -1,0 +1,20 @@
+.{
+    .name = .kerrzbb,
+    .fingerprint = 0xa3d166e7343deeb7,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.15.2",
+    .dependencies = .{
+        // Local checkout during development. Switch to a pinned
+        // `git+https://git.sr.ht/~fjebaker/kerrz#<commit>` URL for releases.
+        .kerrz = .{ .path = "../kerrz" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "validation",
+        "include",
+        "LICENSE",
+        "README.md",
+    },
+}

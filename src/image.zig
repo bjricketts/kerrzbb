@@ -24,6 +24,7 @@ const kerrz = @import("kerrz");
 const disc = @import("disc.zig");
 const quadrature = @import("quadrature.zig");
 const parallel = @import("parallel.zig");
+const trace_guard = @import("trace_guard.zig");
 
 const KerrMetric = kerrz.KerrMetric;
 const FourVector = kerrz.FourVector;
@@ -115,7 +116,17 @@ fn Setup(comptime T: type) type {
         /// First equatorial crossing of the ray with impact parameters
         /// (alpha, beta).
         fn cross(self: Self, alpha: T, beta: T) Hit {
-            const geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, alpha, beta);
+            // Rays that kerrz cannot trace safely are moved by a
+            // tiny relative change of the image radius (see trace_guard.zig).
+            var geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, alpha, beta);
+            var k: usize = 0;
+            while (trace_guard.unsafe(self.a.x, geod.eta.x, geod.lambda.x, self.x_obs.r.x)) : (k += 1) {
+                if (k == trace_guard.nudges.len) {
+                    return .{ .r = .zero, .geod = geod, .captured = true, .escaped = false };
+                }
+                const f: T = .promote(1.0 + trace_guard.nudges[k]);
+                geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, A.mult(alpha, f), A.mult(beta, f));
+            }
             const res = geod.traceToAngle(self.metric, .promote(std.math.pi / 2.0), .{});
             return .{
                 .r = res.r,

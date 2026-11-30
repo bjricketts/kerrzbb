@@ -31,6 +31,7 @@ const kerrz = @import("kerrz");
 const disc = @import("disc.zig");
 const quadrature = @import("quadrature.zig");
 const parallel = @import("parallel.zig");
+const trace_guard = @import("trace_guard.zig");
 
 pub const Options = struct {
     /// Radial nodes between r_in and r_max, clustered toward r_in.
@@ -191,13 +192,9 @@ fn Ray(comptime T: type) type {
         /// infinity) at a finite radius.
         crossed: bool,
 
-        fn trace(
-            metric: kerrz.KerrMetric(T),
-            loc: Local(T),
-            r_a: T,
-            psi: T,
-            chi: f64,
-        ) Self {
+        const Launch = struct { geod: kerrz.NullGeodesic(T), nphi: T, nz: T };
+
+        fn launch(loc: Local(T), r_a: T, psi: T, chi: f64) Launch {
             // Orthonormal basis around the (aberrated) black hole direction,
             // in (e_r, e_phi, e_z) components.
             const e1 = [2]T{ A.div(.one, loc.gamma).neg(), loc.v };
@@ -220,10 +217,30 @@ fn Ray(comptime T: type) type {
             var geod = kerrz.NullGeodesic(T).fromConstantsOfMotion(x, E, L, Q);
             geod.theta_sign = -1;
             geod.radial_sign = if (nr.x >= 0) 1 else -1;
-            const res = geod.traceToAngle(metric, .promote(std.math.pi / 2.0), .{});
+            return .{ .geod = geod, .nphi = nphi, .nz = nz };
+        }
+
+        fn trace(
+            metric: kerrz.KerrMetric(T),
+            loc: Local(T),
+            r_a: T,
+            psi: T,
+            chi: f64,
+        ) Self {
+            // Rays that kerrz cannot trace safely are moved by a
+            // tiny relative change of psi (see trace_guard.zig).
+            var l = launch(loc, r_a, psi, chi);
+            var k: usize = 0;
+            while (trace_guard.unsafe(metric.a.x, l.geod.eta.x, l.geod.lambda.x, r_a.x)) : (k += 1) {
+                if (k == trace_guard.nudges.len) {
+                    return .{ .geod = l.geod, .nphi = l.nphi, .nz = l.nz, .r_e = .zero, .crossed = false };
+                }
+                l = launch(loc, r_a, A.mult(psi, .promote(1.0 + trace_guard.nudges[k])), chi);
+            }
+            const res = l.geod.traceToAngle(metric, .promote(std.math.pi / 2.0), .{});
             const crossed = res.status != .event_horizon and res.status != .infinity and
                 std.math.isFinite(res.r.x) and res.r.x > 0;
-            return .{ .geod = geod, .nphi = nphi, .nz = nz, .r_e = res.r, .crossed = crossed };
+            return .{ .geod = l.geod, .nphi = l.nphi, .nz = l.nz, .r_e = res.r, .crossed = crossed };
         }
     };
 }
@@ -735,4 +752,37 @@ test "returning radiation: energy conservation and returned fractions" {
         try testing.expectApproxEqRel(b.eps, b.net, 5e-3);
         try testing.expectApproxEqRel(c.iota_ret, iota, 0.1);
     }
+}
+
+test "kernel at a spin where a ray hits kerrz's root cancellation" {
+    // Found by an MCMC run: at this spin one backward ray (r_a = 156.7,
+    // psi = 0.00707) has P = 2.7e-8 in kerrz's resolvent cubic, whose roots
+    // then came out NaN and aborted the process (see trace_guard.zig).
+    const a = -0.999780280584246;
+    const r_in = disc.iscoRadius(D0, .promote(a));
+    const k = try buildKernel(D0, std.testing.allocator, .promote(a), r_in, false, .{});
+    defer k.deinit();
+    for (k.k_in) |v| try std.testing.expect(std.math.isFinite(v.x));
+}
+
+test "kernel at a spin where the inner-edge bisection meets a double root" {
+    // Found by an MCMC run: the bisection for psi_in at r_a = 3.02 converges
+    // onto the critical curve, where kerrz's case III parameter k rounds above
+    // 1 (see trace_guard.zig).
+    const a = 0.7859251380181365;
+    const r_in = disc.iscoRadius(D0, .promote(a));
+    const k = try buildKernel(D0, std.testing.allocator, .promote(a), r_in, false, .{});
+    defer k.deinit();
+    for (k.k_in) |v| try std.testing.expect(std.math.isFinite(v.x));
+}
+
+test "kernel at a spin where a tangential ergosphere ray breaks case I" {
+    // Found by an MCMC run: at r_a = 1.9965 a near-zero-energy backward ray
+    // starts almost at a turning point and kerrz's |x1| <= 1 check fails
+    // (see trace_guard.zig).
+    const a = 0.9432202041806631;
+    const r_in = disc.iscoRadius(D0, .promote(a));
+    const k = try buildKernel(D0, std.testing.allocator, .promote(a), r_in, false, .{});
+    defer k.deinit();
+    for (k.k_in) |v| try std.testing.expect(std.math.isFinite(v.x));
 }

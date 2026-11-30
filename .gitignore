@@ -11,3 +11,5 @@ validation/kerrbb_table.json
 zig-out/
 .DS_Store
 validation/ctf_compare.json
+validation/grid_comparison/
+*.png
