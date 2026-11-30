@@ -25,6 +25,11 @@ Outputs, in --out-dir (default validation/grid_comparison):
   summary_rflag{r}.png
                      heatmaps of the largest deviation over (spin, incl),
                      one panel per (lflag, eta)
+  residual_vs_energy.png
+                     percentiles over all nodes of kerrzbb / kerrbb - 1 against
+                     E / E_pk, at the table energies
+  deviation_at_energy_rflag{r}.png
+                     signed deviation at E / E_pk = 0.03, 0.3, 1, 3 over (a, i)
   nodes/rflag{r}_lflag{l}_eta{eta}.pdf
                      one page per inclination, one panel per spin, showing
                      kerrzbb / kerrbb - 1 against energy
@@ -321,6 +326,98 @@ def plot_nodes(path, rflag, lflag, ie, eta, spin, incl, energy, ref, results, do
 # ------------------------------------------------------------------ main
 
 
+def plot_energy(out_dir, rflags, eta, spin, incl, energy, ref, results, done, threshold):
+    """kerrzbb / kerrbb - 1 at the table energies, against E / E_pk (E_pk: table
+    energy where the node's E^2 N peaks, refined by a parabola in ln E)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import SymLogNorm
+
+    le = np.log(energy)
+    p = energy**2 * ref                                       # [r, l, eta, incl, spin, E]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lp = np.log(np.where(p > 0, p, np.nan))
+    j = np.nanargmax(np.where(np.isfinite(lp), lp, -np.inf), axis=-1)
+    j = np.clip(j, 1, energy.size - 2)
+    y = [np.take_along_axis(lp, (j + d)[..., None], -1)[..., 0] for d in (-1, 0, 1)]
+    h = le[1] - le[0]
+    lpk = le[j] + 0.5 * h * (y[0] - y[2]) / (y[0] - 2 * y[1] + y[2])
+    x = le - lpk[..., None]                                   # ln(E / E_pk)
+    good = (ref > 0) & (p > threshold * np.nanmax(p, axis=-1, keepdims=True)) & done[..., None]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        dev = np.where(good, results / ref - 1, np.nan)
+
+    xb = np.linspace(np.log(0.005), np.log(5.0), 61)   # beyond ~5 E_pk only a biased subset of nodes remains
+    xc = np.exp(0.5 * (xb[1:] + xb[:-1]))
+    ies = [0, 1, eta.size - 1]
+    fig, axes = plt.subplots(len(rflags), len(ies), figsize=(4.2 * len(ies), 3.3 * len(rflags)),
+                             sharex=True, sharey="row", constrained_layout=True, squeeze=False)
+    for row, r in enumerate(rflags):
+        for col, ie in enumerate(ies):
+            ax = axes[row, col]
+            X, Y = x[r, :, ie].ravel(), dev[r, :, ie].ravel()
+            ok = np.isfinite(Y)
+            b = np.digitize(X[ok], xb) - 1
+            q = np.full((xc.size, 5), np.nan)
+            for k in range(xc.size):
+                v = Y[ok][b == k]
+                if v.size > 200:
+                    q[k] = np.percentile(v, [0.5, 16, 50, 84, 99.5])
+            ax.fill_between(xc, 100 * q[:, 0], 100 * q[:, 4], color="C3", alpha=0.15, lw=0, label="0.5-99.5%")
+            ax.fill_between(xc, 100 * q[:, 1], 100 * q[:, 3], color="C3", alpha=0.4, lw=0, label="16-84%")
+            ax.plot(xc, 100 * q[:, 2], c="C3", lw=1.4, label="median")
+            ax.axhline(0, c="k", lw=0.5)
+            ax.axvline(1, c="0.5", lw=0.5, ls=":")
+            ax.set_xscale("log")
+            ax.set_yscale("symlog", linthresh=0.1)
+            ax.axhspan(-0.1, 0.1, color="0.5", alpha=0.07, lw=0)
+            ax.text(0.03, 0.92, f"rflag={r}, $\\eta$={eta[ie]:.1f}", transform=ax.transAxes, fontsize=9)
+            if col == 0:
+                ax.set_ylabel("kerrzbb / kerrbb $-$ 1 (%)")
+            if row == len(rflags) - 1:
+                ax.set_xlabel(r"$E / E_{\rm pk}$ at the table energies")
+    axes[0, 0].legend(fontsize=7, loc="lower left", title="both lflag, all supported (a, i)\nshaded: linear part of the symlog axis (|dev| < 0.1%);\ncurves bend at its edges", title_fontsize=7)
+    fig.savefig(out_dir / "residual_vs_energy.png", dpi=130)
+    plt.close(fig)
+
+    # signed deviation at fixed E / E_pk, interpolated between table energies (lflag = 0)
+    targets = [0.03, 0.3, 1.0, 3.0]
+    xi = np.arange(spin.size)
+    ticks = [k for k, a in enumerate(spin) if np.isclose(a, [-0.9, -0.5, 0.0, 0.5, 0.9043, 0.99029,
+                                                              0.99825, 0.9999], atol=5e-5).any()]
+    snorm = SymLogNorm(linthresh=1e-3, vmin=-0.1, vmax=0.1, base=10)
+    for r in rflags:
+        if not done[r].any():
+            continue
+        fig, axes = plt.subplots(len(targets), eta.size, figsize=(2.6 * eta.size, 2.5 * len(targets) + 0.6),
+                                 sharex=True, sharey=True, constrained_layout=True)
+        for row, t in enumerate(targets):
+            v = np.full((eta.size, incl.size, spin.size), np.nan)
+            for idx in np.ndindex(*v.shape):
+                d_, x_ = dev[(r, 0) + idx], x[(r, 0) + idx]
+                ok = np.isfinite(d_)
+                if ok.sum() > 2 and x_[ok][0] <= np.log(t) <= x_[ok][-1]:
+                    v[idx] = np.interp(np.log(t), x_[ok], d_[ok])
+            for ie in range(eta.size):
+                ax = axes[row, ie]
+                ax.set_facecolor("0.85")
+                im = ax.pcolormesh(xi, incl, v[ie], norm=snorm, cmap="RdBu_r", shading="nearest")
+                if ie == 0:
+                    ax.set_ylabel(f"E = {t:g} $E_{{\\rm pk}}$\ni (deg)")
+                if row == 0:
+                    ax.text(0.03, 0.92, f"$\\eta$={eta[ie]:.1f}", transform=ax.transAxes, fontsize=9)
+        for ax in axes[-1]:
+            ax.set_xticks(ticks)
+            ax.set_xticklabels([f"{spin[k]:.4g}" for k in ticks], rotation=70, fontsize=7)
+            ax.set_xlabel("a (table node index)")
+        fig.colorbar(im, ax=axes, shrink=0.6, label="kerrzbb / kerrbb $-$ 1 at table energies (symlog)")
+        fig.text(0.5, -0.01, f"rflag = {r}, lflag = 0.  Grey: unsupported spin, or energy outside "
+                 f"$E^2N$ > {threshold:g} peak.", ha="center", fontsize=8)
+        fig.savefig(out_dir / f"deviation_at_energy_rflag{r}.png", dpi=130, bbox_inches="tight")
+        plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -336,6 +433,9 @@ def main():
                         help="inclination (deg) used for the i = 0 nodes")
     parser.add_argument("--threshold", type=float, default=1e-3,
                         help="metrics use energies where E^2 N > threshold x peak")
+    parser.add_argument("--kerrbb-kpc", type=float, default=3.085e21,
+                        help="kiloparsec in cm implied by kerrbb's table normalisation; "
+                             "kerrzbb is rescaled to it for the comparison (0: no rescaling)")
     parser.add_argument("--recompute", action="store_true")
     parser.add_argument("--plot-only", action="store_true")
     parser.add_argument("--no-node-plots", action="store_true",
@@ -367,6 +467,16 @@ def main():
     if not args.plot_only:
         run(args, eta, spin, incl, energy, results, done, cache_path, ref)
 
+    # kerrbb's table corresponds to 1 kpc = 3.085e21 cm (fitted from the
+    # eta = 0 residual: a pure normalisation offset, 3.08504e21 cm), whereas
+    # kerrzbb uses the IAU parsec. N ~ D^-2, so compare kerrzbb evaluated at
+    # D * kerrbb_kpc / kpc_IAU. The cache keeps the unscaled spectra.
+    kpc_iau = 3.0856775814913673e21
+    scale = (kpc_iau / args.kerrbb_kpc) ** 2 if args.kerrbb_kpc > 0 else 1.0
+    if scale != 1.0:
+        print(f"comparing kerrzbb x {scale:.7f} (1 kpc = {args.kerrbb_kpc:.6g} cm in kerrbb)")
+    results = results * scale
+
     worst, worst_e, ratio = all_metrics(eta, spin, incl, energy, ref, results, done,
                                         args.threshold)
     write_csv(args.out_dir / "metrics.csv", eta, spin, incl, done, worst, worst_e, ratio)
@@ -391,6 +501,7 @@ def main():
                 plot_nodes(path, rflag, lflag, ie, eta, spin, incl, energy, ref, results,
                            done, worst, args.threshold, args.face_on_incl)
                 print("wrote", path)
+    plot_energy(args.out_dir, args.rflag, eta, spin, incl, energy, ref, results, done, args.threshold)
     print("wrote", args.out_dir / "metrics.csv")
 
 

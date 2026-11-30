@@ -113,6 +113,32 @@ int kzbb_model_evaluate(kzbb_Model *model, const kzbb_Params *params,
                         uint32_t free_mask, const double *edges, size_t n_bins,
                         double *flux, double *jacobian);
 
+/* One sample of the disc image (B1 image-plane grid), value only. */
+typedef struct {
+    double alpha, beta; /* image-plane coordinates, r_g */
+    double area;        /* d alpha d beta, r_g^2; 0 for captured rays */
+    double r;           /* emission radius, r_g */
+    double g;           /* redshift E_obs / E_em */
+    double cos_em;      /* cosine of the emission angle (comoving frame) */
+    double flux;        /* emitted flux ftilde_out(r), eq. 13 of Li et al. */
+    double weight;      /* N_k(E) = weight E^2 / (exp(x0 E) - 1), photons keV^-1 cm^-2 s^-1 */
+    double x0;          /* keV^-1; observed colour temperature kT = 1 / x0 keV (inf: no emission) */
+} kzbb_ImageSample;
+
+/* Number of samples kzbb_image_samples writes for these options (NULL: defaults):
+ * n_theta * (n_rho + n_outer). */
+size_t kzbb_image_sample_count(const kzbb_Options *options);
+
+/*
+ * The disc image behind the spectrum: every image-plane sample with its
+ * contribution to N(E). Summing N_k(E) over samples gives the model's
+ * differential spectrum. Order: n_theta x n_rho strong-field samples
+ * (theta-major), then n_outer x n_theta weak-field samples (radius-major).
+ * capacity must be at least kzbb_image_sample_count(options).
+ */
+int kzbb_image_samples(const kzbb_Params *params, const kzbb_Options *options,
+                       kzbb_ImageSample *out, size_t capacity);
+
 const char *kzbb_status_string(int code);
 const char *kzbb_version(void);
 

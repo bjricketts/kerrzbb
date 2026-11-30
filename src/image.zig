@@ -56,6 +56,9 @@ pub fn Sample(comptime T: type) type {
         /// Cosine of the emission angle to the disc normal in the comoving
         /// frame (eq. C23).
         cos_em: T,
+        /// Image-plane coordinates in r_g (value only; for visualisation).
+        alpha: f64 = 0,
+        beta: f64 = 0,
     };
 }
 
@@ -282,6 +285,8 @@ fn outerSamples(
                 .r = r,
                 .g = em.g,
                 .cos_em = em.cos_em,
+                .alpha = r_val * @cos(phi),
+                .beta = r_val * @sin(phi) * cos_i.x,
             };
             k += 1;
         }
@@ -349,10 +354,10 @@ pub fn traceImage(
                     const hit = c.s.cross(ab[0], ab[1]);
                     const k = j * c.opts.n_rho + i;
                     if (hit.captured) {
-                        c.out[k] = .{ .weight = .zero, .r = c.r_in, .g = .one, .cos_em = .one };
+                        c.out[k] = .{ .weight = .zero, .r = c.r_in, .g = .one, .cos_em = .one, .alpha = ab[0].x, .beta = ab[1].x };
                     } else {
                         const em = c.s.emission(hit.r, hit.geod.lambda, hit.geod.eta);
-                        c.out[k] = .{ .weight = weight, .r = hit.r, .g = em.g, .cos_em = em.cos_em };
+                        c.out[k] = .{ .weight = weight, .r = hit.r, .g = em.g, .cos_em = em.cos_em, .alpha = ab[0].x, .beta = ab[1].x };
                     }
                 }
             }
@@ -417,6 +422,8 @@ pub fn tracePixels(
                 .r = hit.r,
                 .g = em.g,
                 .cos_em = em.cos_em,
+                .alpha = ab[0].x,
+                .beta = ab[1].x,
             });
         }
     }

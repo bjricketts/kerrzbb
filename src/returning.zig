@@ -267,14 +267,25 @@ fn innerEdge(
         }
     };
 
-    // Coarse scan in log(psi), then bisection.
-    const n_scan = 48;
+    // Scan psi upward, then bisect. The scan merges points uniform in log(psi)
+    // (resolving the edge when it lies close to the black hole direction) with
+    // points uniform in psi: near the disc plane (chi -> 0) the rays land on
+    // the disc only in a window ~0.05 rad wide around psi ~ 1.7, which a scan
+    // in log(psi) alone steps over, dropping the whole chi column.
+    const n_log = 48;
+    const n_lin = 160;
     const span = @log(std.math.pi / psi_min);
     var prev = psi_min;
     if (Probe.onDisc(metric_v, loc_v, r_a.x, r_in.x, psi_min, chi)) return .promote(psi_min);
     var found: ?f64 = null;
-    for (1..n_scan + 1) |k| {
-        const psi = psi_min * @exp(span * @as(f64, @floatFromInt(k)) / n_scan);
+    var k_log: usize = 1;
+    var k_lin: usize = 1;
+    while (k_log <= n_log or k_lin <= n_lin) {
+        const p_log = if (k_log <= n_log) psi_min * @exp(span * @as(f64, @floatFromInt(k_log)) / n_log) else std.math.inf(f64);
+        const p_lin = if (k_lin <= n_lin) psi_min + (std.math.pi - psi_min) * @as(f64, @floatFromInt(k_lin)) / n_lin else std.math.inf(f64);
+        const psi = @min(p_log, p_lin);
+        if (p_log <= p_lin) k_log += 1;
+        if (p_lin <= p_log) k_lin += 1;
         if (Probe.onDisc(metric_v, loc_v, r_a.x, r_in.x, psi, chi)) {
             found = psi;
             break;
@@ -785,4 +796,24 @@ test "kernel at a spin where a tangential ergosphere ray breaks case I" {
     const k = try buildKernel(D0, std.testing.allocator, .promote(a), r_in, false, .{});
     defer k.deinit();
     for (k.k_in) |v| try std.testing.expect(std.math.isFinite(v.x));
+}
+
+test "returning radiation near the inner edge matches Li et al. (2005) Fig. 1" {
+    // F_in for a = 0.999, eta = 0, isotropic emission, digitised from the
+    // paper's Fig. 1 (log ftilde, ~0.005 dex). Close to r_in the backward
+    // rays reach the disc only through a narrow window in psi at small chi;
+    // a scan that steps over it drops whole chi columns and F_in falls
+    // ~0.1 dex low between log r = 0.15 and 0.25.
+    const a: D0 = .promote(0.999);
+    const r_in = disc.iscoRadius(D0, a);
+    const kernel = try buildKernel(D0, testing.allocator, a, r_in, false, .{});
+    defer kernel.deinit();
+    const profile = try solve(D0, testing.allocator, kernel, .zero);
+    defer profile.deinit();
+    const cases = [_][2]f64{ .{ 0.175, -1.666 }, .{ 0.2, -1.748 }, .{ 0.225, -1.823 }, .{ 0.5, -2.555 }, .{ 1.0, -3.882 } };
+    for (cases) |c| {
+        const r: D0 = .promote(std.math.pow(f64, 10, c[0]));
+        const log_fin = std.math.log10(profile.returningIn(r).x);
+        try testing.expectApproxEqAbs(c[1], log_fin, 0.03);
+    }
 }

@@ -501,6 +501,91 @@ pub fn Spectrum(comptime T: type) type {
 
 /// Photon flux per energy bin, written to `out` (length edges.len - 1),
 /// energies in keV.
+/// Per-sample description of the disc image, for visualisation and for
+/// decomposing the spectrum (e.g. by emission radius). Value only.
+pub const ImageSample = extern struct {
+    /// Image-plane coordinates in r_g.
+    alpha: f64,
+    beta: f64,
+    /// Solid angle d alpha d beta in r_g^2; 0 for captured rays.
+    area: f64,
+    /// Emission radius, redshift g = E_obs / E_em, and cosine of the
+    /// emission angle in the comoving frame.
+    r: f64,
+    g: f64,
+    cos_em: f64,
+    /// Emitted flux ftilde_out(r) (eq. 13), including self-irradiation when
+    /// enabled.
+    flux: f64,
+    /// N_k(E) = weight E^2 / (exp(x0 E) - 1) photons keV^-1 cm^-2 s^-1, so
+    /// the model's N(E) is the sum over samples. weight = norm N0 area Upsilon.
+    weight: f64,
+    /// mu / (g ftilde^{1/4}) in keV^-1: the observed colour temperature of
+    /// the sample is kT = 1 / x0 keV. Infinite where nothing is emitted.
+    x0: f64,
+};
+
+/// The B1 image-plane samples for `params`, with each sample's contribution
+/// to N(E). The caller owns the returned slice. Samples are ordered as in
+/// `image.traceImage`: n_theta x n_rho strong-field samples, then n_outer x
+/// n_theta weak-field ones.
+pub fn imageSamples(
+    allocator: std.mem.Allocator,
+    params: Params(D0),
+    opts_in: Options,
+) Error![]ImageSample {
+    const A = D0.Algebra;
+    var opts = opts_in;
+    opts.image.n_threads = opts.n_threads;
+    opts.returning.n_threads = opts.n_threads;
+    if (params.eta.x < 0 or params.mass.x <= 0 or params.mdot.x <= 0 or
+        params.distance.x <= 0 or params.fcol.x <= 0)
+        return Error.InvalidParameter;
+
+    const r_ms = disc.iscoRadius(D0, params.a);
+    const r_in: D0 = if (params.r_in) |r| blk: {
+        if (r.x < r_ms.x) return Error.InnerRadiusBelowIsco;
+        break :blk r;
+    } else r_ms;
+
+    const samples = try image.traceImage(D0, allocator, params.a, params.incl, r_in, opts.image);
+    defer allocator.free(samples);
+
+    var profile: ?returning.Profile(D0) = null;
+    defer if (profile) |pr| pr.deinit();
+    if (params.returning_radiation) {
+        const kernel = try returning.buildKernel(D0, allocator, params.a, r_in, params.limb_darkening, opts.returning);
+        defer kernel.deinit();
+        profile = try returning.solve(D0, allocator, kernel, params.eta);
+    }
+
+    const n0 = A.mult(params.norm, constants.normalisation(D0, params.fcol, params.mass, params.distance));
+    const mu = constants.temperatureScale(D0, params.fcol, params.mdot, params.mass);
+
+    const out = try allocator.alloc(ImageSample, samples.len);
+    for (samples, out) |smp, *o| {
+        o.* = .{
+            .alpha = smp.alpha,
+            .beta = smp.beta,
+            .area = smp.weight.x,
+            .r = smp.r.x,
+            .g = smp.g.x,
+            .cos_em = smp.cos_em.x,
+            .flux = 0,
+            .weight = 0,
+            .x0 = std.math.inf(f64),
+        };
+        if (smp.weight.x == 0) continue;
+        const f = if (profile) |pr| pr.flux(smp.r) else disc.fluxNoReturn(D0, smp.r, params.a, r_in, params.eta);
+        o.flux = f.x;
+        if (!(f.x > 0)) continue;
+        const upsilon: f64 = if (params.limb_darkening) 0.5 + 0.75 * smp.cos_em.x else 1.0;
+        o.weight = n0.x * smp.weight.x * upsilon;
+        o.x0 = mu.x / (smp.g.x * @sqrt(@sqrt(f.x)));
+    }
+    return out;
+}
+
 pub fn photonFlux(
     comptime T: type,
     allocator: std.mem.Allocator,
@@ -660,5 +745,44 @@ test "log-energy grid matches the direct per-bin quadrature" {
         if (d.x < 1e-8 * peak) continue;
         try testing.expectApproxEqRel(d.x, g.x, 1e-7);
         inline for (0..2) |j| try testing.expectApproxEqAbs(d.dx[j], g.dx[j], 1e-6 * @abs(d.dx[j]) + 1e-9 * d.x);
+    }
+}
+
+test "image samples reproduce the spectrum and carry image-plane coordinates" {
+    inline for (.{ false, true }) |rflag| {
+        var p = defaultParams(D0);
+        p.eta = .promote(0.5);
+        p.limb_darkening = true;
+        p.returning_radiation = rflag;
+        const opts: Options = .{
+            .image = test_image,
+            .returning = .{ .n_radii = 16, .n_psi = 16, .n_chi = 8 },
+        };
+        const samples = try imageSamples(testing.allocator, p, opts);
+        defer testing.allocator.free(samples);
+        try testing.expectEqual(image.sampleCount(test_image), samples.len);
+
+        const spec = try Spectrum(D0).init(testing.allocator, p, opts);
+        defer spec.deinit();
+        for ([_]f64{ 0.1, 1.0, 3.0, 8.0 }) |E| {
+            var sum: f64 = 0;
+            for (samples) |s| {
+                if (s.weight == 0) continue;
+                sum += s.weight * E * E / std.math.expm1(s.x0 * E);
+            }
+            try testing.expectApproxEqRel(spec.density(E).x, sum, 1e-12);
+        }
+
+        // Weak-field samples: alpha = r cos phi, beta = r sin phi cos i.
+        const k0 = test_image.n_theta * test_image.n_rho;
+        const cos_i = @cos(p.incl.x);
+        for (samples[k0..]) |s| {
+            const r_proj = @sqrt(s.alpha * s.alpha + (s.beta / cos_i) * (s.beta / cos_i));
+            try testing.expectApproxEqRel(s.r, r_proj, 1e-12);
+        }
+        // Strong-field samples lie inside the r_break image.
+        for (samples[0..k0]) |s| {
+            try testing.expect(@sqrt(s.alpha * s.alpha + s.beta * s.beta) < 1.01 * test_image.r_break);
+        }
     }
 }

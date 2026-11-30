@@ -3,6 +3,8 @@
 const std = @import("std");
 const kerrbb = @import("kerrbb.zig");
 const image = @import("image.zig");
+const spectrum = @import("spectrum.zig");
+const kerrz = @import("kerrz");
 
 const Parameter = kerrbb.Parameter;
 const n_parameters = @typeInfo(Parameter).@"enum".fields.len;
@@ -219,6 +221,47 @@ export fn kzbb_model_evaluate(
         return @intFromEnum(Status.invalid_argument);
     m.evaluate(q.params, q.free, q.edges, q.flux, q.jacobian) catch |err|
         return @intFromEnum(statusFromError(err));
+    return @intFromEnum(Status.success);
+}
+
+pub const ImageSample = spectrum.ImageSample;
+
+/// Number of samples kzbb_image_samples writes for these options.
+export fn kzbb_image_sample_count(options: ?*const Options) usize {
+    const o = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+    return image.sampleCount(o.image);
+}
+
+export fn kzbb_image_samples(
+    params: ?*const Params,
+    options: ?*const Options,
+    out: ?[*]ImageSample,
+    capacity: usize,
+) c_int {
+    const p = params orelse return @intFromEnum(Status.invalid_argument);
+    const dst = out orelse return @intFromEnum(Status.invalid_argument);
+    if (options) |o| if (!validOptions(o.*)) return @intFromEnum(Status.invalid_argument);
+    const opts = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+    if (capacity < image.sampleCount(opts.image)) return @intFromEnum(Status.invalid_argument);
+    if (!(p.incl > 0 and p.incl <= 89)) return @intFromEnum(Status.inclination_out_of_range);
+    const D0 = kerrz.DualNumber(f64, 0);
+    const sp: spectrum.Params(D0) = .{
+        .eta = .promote(p.eta),
+        .a = .promote(p.a),
+        .incl = .promote(std.math.degreesToRadians(p.incl)),
+        .mass = .promote(p.mass),
+        .mdot = .promote(p.mdot),
+        .distance = .promote(p.distance),
+        .fcol = .promote(p.fcol),
+        .norm = .promote(p.norm),
+        .r_in = if (p.use_r_in != 0) D0.promote(p.r_in) else null,
+        .limb_darkening = p.limb_darkening != 0,
+        .returning_radiation = p.returning_radiation != 0,
+    };
+    const samples = spectrum.imageSamples(std.heap.c_allocator, sp, opts) catch |err|
+        return @intFromEnum(statusFromError(err));
+    defer std.heap.c_allocator.free(samples);
+    @memcpy(dst[0..samples.len], samples);
     return @intFromEnum(Status.success);
 }
 

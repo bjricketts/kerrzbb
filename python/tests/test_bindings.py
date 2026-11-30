@@ -73,3 +73,28 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_image_samples_sum_to_spectrum():
+    model = KerrzBB(**FAST)
+    kw = dict(a=0.9, incl=60, mass=10, mdot=1, distance=10, eta=0.3,
+              limb_darkening=True, returning_radiation=True)
+    s = model.image_samples(**kw)
+    n = model.options.n_theta * (model.options.n_rho + model.options.n_outer)
+    assert s.size == n
+    edges = np.geomspace(0.5, 20, 41)
+    flux = model(edges, **kw)
+    # integrate sum_k N_k(E) over each bin in ln E
+    x, w = np.polynomial.legendre.leggauss(16)
+    le = np.log(edges)
+    mid, half = 0.5 * (le[1:] + le[:-1]), 0.5 * (le[1:] - le[:-1])
+    E = np.exp(mid[:, None] + half[:, None] * x)
+    em = s[s["weight"] > 0]
+    nE = (em["weight"] * E[..., None] ** 2 / np.expm1(np.minimum(em["x0"] * E[..., None], 700))).sum(-1)
+    ours = (nE * E * w).sum(-1) * half
+    np.testing.assert_allclose(ours, flux, rtol=1e-6)
+    assert np.all(s["area"] >= 0)
+    # weak-field samples: alpha = r cos phi, beta = r sin phi cos i
+    outer = s[model.options.n_theta * model.options.n_rho:]
+    np.testing.assert_allclose(np.hypot(outer["alpha"], outer["beta"] / np.cos(np.radians(60))),
+                               outer["r"], rtol=1e-12)

@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-__all__ = ["KerrzBB", "KerrzBBError", "PARAMETERS"]
+__all__ = ["KerrzBB", "KerrzBBError", "PARAMETERS", "IMAGE_FIELDS"]
 
 #: Parameter names in Jacobian-column order (bit k of the free mask).
 PARAMETERS = ("eta", "a", "incl", "mass", "mdot", "distance", "fcol", "norm", "r_in")
@@ -52,6 +52,15 @@ class _Options(ctypes.Structure):
         ("energy_grid", ctypes.c_int),
         ("grid_step", ctypes.c_double),
     ]
+
+
+class _ImageSample(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_double) for name in
+                ("alpha", "beta", "area", "r", "g", "cos_em", "flux", "weight", "x0")]
+
+
+#: Fields of the structured array returned by KerrzBB.image_samples.
+IMAGE_FIELDS = tuple(name for name, _ in _ImageSample._fields_)
 
 
 class KerrzBBError(RuntimeError):
@@ -114,6 +123,13 @@ class KerrzBB:
         lib.kzbb_status_string.argtypes = [ctypes.c_int]
         lib.kzbb_status_string.restype = ctypes.c_char_p
         lib.kzbb_version.restype = ctypes.c_char_p
+        lib.kzbb_image_sample_count.argtypes = [ctypes.POINTER(_Options)]
+        lib.kzbb_image_sample_count.restype = ctypes.c_size_t
+        lib.kzbb_image_samples.argtypes = [
+            ctypes.POINTER(_Params), ctypes.POINTER(_Options),
+            ctypes.POINTER(_ImageSample), ctypes.c_size_t,
+        ]
+        lib.kzbb_image_samples.restype = ctypes.c_int
 
         self.options = lib.kzbb_default_options()
         for key, value in options.items():
@@ -172,6 +188,36 @@ class KerrzBB:
         if status != 0:
             raise KerrzBBError(status, self._lib.kzbb_status_string(status).decode())
         return (flux, jac) if n_free else flux
+
+    def image_samples(self, *, a, incl, mass, mdot, distance, eta=0.0, fcol=1.7,
+                      norm=1.0, r_in=None, limb_darkening=False,
+                      returning_radiation=False):
+        """The image-plane samples behind the spectrum, as a structured array.
+
+        Fields (see IMAGE_FIELDS): alpha, beta (image plane, r_g), area
+        (d alpha d beta, r_g^2; 0 for captured rays), r, g, cos_em, flux
+        (ftilde_out(r)), weight and x0, such that
+
+            N(E) = sum_k weight_k E^2 / (exp(x0_k E) - 1)
+
+        in photons keV^-1 cm^-2 s^-1; kT_k = 1 / x0_k keV is the observed colour
+        temperature. The first n_theta * n_rho samples form the strong-field
+        polar grid (theta-major), the rest the weak-field region beyond
+        r_break. Uses this object's options; not cached.
+        """
+        params = _Params(
+            eta=eta, a=a, incl=incl, mass=mass, mdot=mdot, distance=distance,
+            fcol=fcol, norm=norm, r_in=0.0 if r_in is None else r_in,
+            use_r_in=int(r_in is not None), limb_darkening=int(limb_darkening),
+            returning_radiation=int(returning_radiation),
+        )
+        n = self._lib.kzbb_image_sample_count(ctypes.byref(self.options))
+        buf = (_ImageSample * n)()
+        status = self._lib.kzbb_image_samples(ctypes.byref(params), ctypes.byref(self.options), buf, n)
+        if status != 0:
+            raise KerrzBBError(status, self._lib.kzbb_status_string(status).decode())
+        dtype = np.dtype([(name, np.float64) for name in IMAGE_FIELDS])
+        return np.frombuffer(bytes(buf), dtype=dtype).copy()
 
     def free_order(self, free):
         """The Jacobian column order for a given set of free parameters."""
