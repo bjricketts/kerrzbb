@@ -68,6 +68,14 @@ fn checkParams(comptime T: type, params: Params(T)) Error!void {
     }
 }
 
+/// The plunging panel must end outside the end of the thermodynamic solution.
+fn checkPlungeOptions(comptime T: type, params: Params(T), opts: Options) Error!void {
+    if (params.plunging == null) return;
+    const po = opts.plunge;
+    if (!(po.alpha > 0 and po.n_steps >= 8 and po.end_offset > 0 and
+        opts.image.horizon_offset > po.end_offset)) return Error.InvalidOptions;
+}
+
 /// Per-sample emission: the local flux ftilde, and the emitter's weight
 /// (norm N0 w Upsilon, rescaled by the local colour correction) and
 /// x0 = mu / (g ftilde^{1/4}). Null when the sample does not emit.
@@ -82,8 +90,17 @@ fn EmissionModel(comptime T: type) type {
         n0: T,
         mu: T,
 
-        fn init(params: Params(T), r_in: T, profile: ?returning.Profile(T)) Self {
-            const pd: ?plunge.Disc(T) = if (params.plunging) |pp| plunge.Disc(T).init(params.a, r_in, pp) else null;
+        fn init(
+            allocator: std.mem.Allocator,
+            params: Params(T),
+            r_in: T,
+            profile: ?returning.Profile(T),
+            plunge_opts: plunge.Options,
+        ) Error!Self {
+            const pd: ?plunge.Disc(T) = if (params.plunging) |pp|
+                try plunge.Disc(T).init(allocator, params.a, r_in, params.mass, params.mdot, pp, plunge_opts)
+            else
+                null;
             const mdot_eff = if (pd) |d| d.mdotEff(params.mdot) else params.mdot;
             return .{
                 .params = params,
@@ -93,6 +110,10 @@ fn EmissionModel(comptime T: type) type {
                 .n0 = A.mult(params.norm, constants.normalisation(T, params.fcol, params.mass, params.distance)),
                 .mu = constants.temperatureScale(T, params.fcol, mdot_eff, params.mass),
             };
+        }
+
+        fn deinit(self: Self) void {
+            if (self.plunging) |d| d.deinit();
         }
 
         fn flux(self: Self, r: T) T {
@@ -126,6 +147,8 @@ pub const Options = struct {
     /// Grids for the returning-radiation kernel (used when
     /// `returning_radiation` is set).
     returning: returning.Options = .{},
+    /// Intra-ISCO thermodynamics (used when `Params.plunging` is set).
+    plunge: plunge.Options = .{},
     /// Threads for the ray tracing, the returning-radiation kernel and the
     /// energy sums (0: one per CPU). Overrides the sub-options' `n_threads`.
     n_threads: usize = 1,
@@ -296,6 +319,7 @@ pub fn Spectrum(comptime T: type) type {
             opts.image.n_threads = opts.n_threads;
             opts.returning.n_threads = opts.n_threads;
             try checkParams(T, params);
+            try checkPlungeOptions(T, params, opts);
             opts.image.plunging = params.plunging != null;
 
             // Geometry with slots (a, i, r_in), or plain values.
@@ -381,7 +405,8 @@ pub fn Spectrum(comptime T: type) type {
             r_in: T,
             profile: ?returning.Profile(T),
         ) Error!Self {
-            const model = EmissionModel(T).init(params, r_in, profile);
+            const model = try EmissionModel(T).init(allocator, params, r_in, profile, opts.plunge);
+            defer model.deinit();
 
             const emitters = try allocator.alloc(Emitter(T), samples.len);
             errdefer allocator.free(emitters);
@@ -604,6 +629,7 @@ pub fn imageSamples(
     opts.image.n_threads = opts.n_threads;
     opts.returning.n_threads = opts.n_threads;
     try checkParams(D0, params);
+    try checkPlungeOptions(D0, params, opts);
     opts.image.plunging = params.plunging != null;
 
     const r_ms = disc.iscoRadius(D0, params.a);
@@ -623,7 +649,8 @@ pub fn imageSamples(
         profile = try returning.solve(D0, allocator, kernel, params.eta);
     }
 
-    const model = EmissionModel(D0).init(params, r_in, profile);
+    const model = try EmissionModel(D0).init(allocator, params, r_in, profile, opts.plunge);
+    defer model.deinit();
 
     const out = try allocator.alloc(ImageSample, samples.len);
     for (samples, out) |smp, *o| {
@@ -855,7 +882,6 @@ fn plungingParams(comptime T: type) Params(T) {
         .delta_j = .promote(0.05),
         .fcol_isco = .promote(2.0),
         .xi = .promote(0.5),
-        .u_isco = .promote(0.1),
     };
     return p;
 }
@@ -907,7 +933,7 @@ test "outside the ISCO, plunging mode is kerrbb with eta(delta_J) and Mdot_eff" 
 }
 
 test "plunging spectrum derivatives match finite differences for every parameter" {
-    const N = 11;
+    const N = 10;
     const D = kerrz.DualNumber(f64, N);
     const edges = [_]f64{ 0.1, 0.5, 2.0, 6.0, 15.0 };
     const n_bins = edges.len - 1;
@@ -915,9 +941,9 @@ test "plunging spectrum derivatives match finite differences for every parameter
     const pp = base.plunging.?;
     const values = [N]f64{
         base.a.x,         base.incl.x, base.mass.x, base.mdot.x, base.distance.x, base.fcol.x, 1.3,
-        pp.delta_j.x,     pp.fcol_isco.x, pp.xi.x,  pp.u_isco.x,
+        pp.delta_j.x,     pp.fcol_isco.x, pp.xi.x,
     };
-    const steps = [N]f64{ 3e-4, 3e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4 };
+    const steps = [N]f64{ 3e-4, 3e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4 };
 
     const Build = struct {
         fn params(comptime T: type, v: [N]f64, seed: bool) Params(T) {
@@ -929,7 +955,7 @@ test "plunging spectrum derivatives match finite differences for every parameter
             return .{
                 .eta = .zero, .a = s[0], .incl = s[1], .mass = s[2], .mdot = s[3],
                 .distance = s[4], .fcol = s[5], .norm = s[6], .limb_darkening = true,
-                .plunging = .{ .delta_j = s[7], .fcol_isco = s[8], .xi = s[9], .u_isco = s[10] },
+                .plunging = .{ .delta_j = s[7], .fcol_isco = s[8], .xi = s[9] },
             };
         }
     };
@@ -970,6 +996,8 @@ test "invalid plunging combinations are rejected" {
     p.returning_radiation = true;
     try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
     p = plungingParams(D0);
-    p.plunging.?.u_isco = .zero;
+    p.plunging.?.delta_j = .promote(-0.01);
     try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
+    p = plungingParams(D0);
+    try testing.expectError(Error.InvalidOptions, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .plunge = .{ .end_offset = 0.05 } }));
 }

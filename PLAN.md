@@ -380,12 +380,19 @@ Goal: emission from inside the ISCO, following fullkerr (Mummery et al. 2024, MN
 - **Not in fullkerr, deferred:** returning radiation from or onto the plunging region. rflag = 1 together with plunging emission must be rejected until then; so must r_in > r_ms.
 
 - **Spectrum** (`src/plunge.zig`, `spectrum.Params.plunging`). Parameters as in fullkerr: δ_J, f_col,I (f2), ξ, with `mdot` the true accretion rate (still in 1e18 g/s) and Ṁ_eff = (1 + η(δ_J))Ṁ inside kerrzbb; `eta` must be 0, `r_in` null and rflag off. Inside the ISCO each emitter carries its own colour correction f_col,I(r_I/r)^ξ (weight × (f_col/f_loc)⁴, x0 × f_col/f_loc).
-  - Intra-ISCO profile for now: Mummery & Balbus (2023) eq. 67, F = F_I (r_I/r)⁵ [1 + |u^r|/u_I]^(−5/4), with u_I an extra parameter (`u_isco`). Step 6 replaces it.
-  - Tests: δ_J = 0 reproduces kerrbb with η = 0 (1e-13); restricted to samples outside the ISCO, plunging mode equals kerrbb with η(δ_J) and (1 + η)Ṁ (1e-12); all 11 parameter derivatives match finite differences (1e-5).
+  - Tests: δ_J = 0 reproduces kerrbb with η = 0 (1e-13); restricted to samples outside the ISCO, plunging mode equals kerrbb with η(δ_J) and (1 + η)Ṁ (1e-12); all 10 parameter derivatives match finite differences (1e-5).
+- **Intra-ISCO thermodynamics** (`plunge.Disc`, Mummery et al. 2024, eqs. A24–A32). Adiabatic plunge, de − (P + e)/ρ dρ = 0, with gas and radiation pressure, H = c_s r²/√(2GMr_I), Σ = Ṁ/(2πr|U^r|), |U^r| = c√(2/3r_I)(r_I/r − 1)^(3/2) + α^(1/2)c_s,I, T_c⁴ = (3κΣ/8)T_R⁴ with κ = κ_es + κ_ff (Kramers). With K = Σ√(2GMr_I)/r², ρ = K/c_s and P = Kc_s, so e and ρ depend on r only through K and the ODE is dT_c/dK in closed form.
+  - RK4 in y = √(r_I/r − 1) (removes the √ singularity of U^r at the ISCO), 256 steps on a grid quadratic in y, cubic Hermite interpolation; generic over T, so the profile carries ∂/∂(a, M, Ṁ, δ_J).
+  - At the ISCO, c_s,I solves c^(9/4) − Bc^(5/4) − A = 0 (fullkerr's `csI`, including the radiation-pressure B term fullkerr loses), and κ is iterated to self-consistency with κ_ff, so T_R is continuous at the ISCO. fullkerr uses κ_es alone there.
+  - `plunge.Options`: α (0.1, fullkerr's hard-coded value), n_steps, end_offset (r₊(1 + 0.005); must be inside the image panel's end).
+  - Tests: gas-only and radiation-only limits reproduce eqs. A34 and A33 (1e-6); converged to 1e-6 against 2048 steps over Ṁ = 0.14–14 × 1e18 g/s; derivatives in (a, M, Ṁ, δ_J) match finite differences (1e-5).
+  - Against fullkerr's `return_temp` with the `rI` fix (sandbox, not in the repo): T_R agrees to ≤ 5e-4 for (a, M, ṁ, δ_J) = (0, 8.5, 0.1, 0.05) and (0.5, 10, 1, 0.04); 0.3–0.8 % for ṁ = 0.01 and for M = 10⁶, where κ_ff matters at the ISCO (with κ_es-only at the ISCO, as fullkerr, 0.2 %).
+  - Mummery et al. (2025) eq. 3 writes the gas-pressure flux with [1 + ε⁻¹(r_I/r − 1)^(3/2)]^(−5/4); eq. A34 of Mummery et al. (2024), and the ODE here, give exponent −1 for the flux (−1/4 for T_R).
 
-Remaining steps: (6) the intra-ISCO thermodynamic ODE, generic over T; (7) top-level parameters, validation of combinations, cache keys; (8) validation against fullkerr; (9) C ABI and bindings.
+Remaining steps: (7) top-level parameters, validation of combinations, cache keys; (8) validation against fullkerr; (9) C ABI and bindings.
 
 fullkerr issues to keep in mind when comparing (as released, built with gfortran 13):
 - `csI` uses an undeclared, uninitialised `rI` (implicitly typed) in the radiation-pressure term; it evaluates as 0. Replacing it with `r_isco` changes c_s,I/c from 1.07e-3 to 1.32e-3 and mid-plunge T_eff by ~3% (a = 0, M = 8.5, ṁ = 0.1, δ_J = 0.05).
 - The straight-line loop (300 < r < 1000) uses the GR grid's `alpha` and `dOmega` instead of `alphan` and `dOmegan`: −32% at 0.1 keV, −7% at 0.2 keV, nothing above ~0.5 keV for those parameters. r_out = 1000.
 - `t_r` is a non-SAVE local that is only set when the geometry is retraced; it works because gfortran puts it in static storage.
+- `return_temp` takes its finite-difference partials with absolute steps, dx = 1e-5 m and dt = 1e-5 keV. At M = 10⁶ M☉ (r ~ 10¹⁰ m) the r step is at round-off and T_R inside the ISCO comes out up to 16 % high; with relative steps it agrees with kerrzbb to 0.8 %. Harmless at stellar masses.
