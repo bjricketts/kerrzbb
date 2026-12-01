@@ -367,3 +367,21 @@ Results:
   (a, i) grid would save only the 2-6 ms of tracing per new (a, i), costs 1e-4 to 1e-2 accuracy
   and exact derivatives, and applies to B1 as much as to CTF. Option: B1 64x48 is converged to
   <= 4e-7 except at high inclination and could be a faster default for i <~ 70 deg.
+
+## Plunging region (branch `plunging-region`, started 2026-12-01)
+
+Goal: emission from inside the ISCO, following fullkerr (Mummery et al. 2024, MNRAS 531, 366; Mummery et al. 2025, arXiv:2505.13119; code at github.com/andymummeryastro/fullkerr).
+
+- **Outside the ISCO nothing new is needed.** fullkerr's profile is Page–Thorne with boundary term (1 − δ_J) j0 x_I / x, which is eq. (D11) with η = δ_J j0 x_I Ω_I / [(1 − E_I)(E_I − Ω_I L_I)] and Ṁ_eff = (1 + η) Ṁ (`disc.etaFromDeltaJ`, checked against fullkerr's `kT_fk` to 1e-9).
+- **Kinematics and redshift come from kerrz.** `orbits.plungingFourVelocity` (Mummery & Balbus 2022) and `redshift.keplerianRedshiftAsymptotic`, which switches to it below `metric.isco`. kerrz's `TraceResult.velocity` returns the backward-trace tangent for r and θ, and `keplerianRedshift` compensates by negating the medium's u^r. Checked (outside the repo) against the closed form 1/(u^t − λu^φ − k_r u^r) on ~1e4 plunging rays, including ones that pass a radial turning point: agreement 1e-12. cos θ_e = g√Q/r holds inside the ISCO too (no θ velocity).
+- **B1 inner panel** (`image.Options.plunging`, `n_plunge`, `horizon_offset`): a second Gauss–Legendre panel in log ρ between the contour of r_lo = r₊(1 + 0.02) and the r_in contour. kerrz flags every crossing below 1.01 r₊ as captured, so r_lo must stay above that. With a test emissivity r⁻³ (finite at the horizon), the part below r₊(1.05) is ≤ 2e-5 of the plunging-region g⁴-weighted flux except at a = 0.998 (3e-3 of a region that is 7e-4 of the total).
+  - Converged to ~1e-9 at moderate inclination, 3e-5 at i = 85° (default grid), 1.5e-3 at a = 0.998, i = 65.5° (ISCO contour on kerrz's case III/II jump). B2 agrees to its own resolution (3e-4 at 1024 × 2048).
+  - Spin and inclination derivatives (including the moving horizon and ISCO contours) match finite differences to ~1e-7.
+- **Not in fullkerr, deferred:** returning radiation from or onto the plunging region. rflag = 1 together with plunging emission must be rejected until then; so must r_in > r_ms.
+
+Remaining steps: (5) spectrum pipeline with a closed-form intra-ISCO profile (Mummery & Balbus 2023 eq. 67, gas pressure) and per-emitter colour correction f₂(r_I/r)^ξ; (6) the intra-ISCO thermodynamic ODE, generic over T; (7) top-level parameters, validation of combinations, cache keys; (8) validation against fullkerr; (9) C ABI and bindings.
+
+fullkerr issues to keep in mind when comparing (as released, built with gfortran 13):
+- `csI` uses an undeclared, uninitialised `rI` (implicitly typed) in the radiation-pressure term; it evaluates as 0. Replacing it with `r_isco` changes c_s,I/c from 1.07e-3 to 1.32e-3 and mid-plunge T_eff by ~3% (a = 0, M = 8.5, ṁ = 0.1, δ_J = 0.05).
+- The straight-line loop (300 < r < 1000) uses the GR grid's `alpha` and `dOmega` instead of `alphan` and `dOmegan`: −32% at 0.1 keV, −7% at 0.2 keV, nothing above ~0.5 keV for those parameters. r_out = 1000.
+- `t_r` is a non-SAVE local that is only set when the geometry is retraced; it works because gfortran puts it in static storage.

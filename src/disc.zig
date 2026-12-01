@@ -89,6 +89,41 @@ pub fn iscoRadius(comptime T: type, a: T) T {
     return A.sub(r, A.div(F, .promote(dF_dr)));
 }
 
+/// Roots x_i of x^3 - 3x + 2a = 0 and the coefficients
+/// 3 (x_i - a)^2 / (2 x_i (x_i - x_j)(x_i - x_k)) of the log(x - x_i) terms in
+/// Page & Thorne (1974) eq. (15n).
+fn PageThorneRoots(comptime T: type) type {
+    const A = T.Algebra;
+    return struct {
+        roots: [3]T,
+        coeffs: [3]T,
+
+        fn init(a: T) @This() {
+            const psi = A.div(A.acos(a), .promote(3));
+            const third = std.math.pi / 3.0;
+            const roots = [3]T{
+                A.mult(.promote(2), A.cos(A.sub(psi, .promote(third)))),
+                A.mult(.promote(2), A.cos(A.add(psi, .promote(third)))),
+                A.mult(.promote(-2), A.cos(psi)),
+            };
+            var coeffs: [3]T = undefined;
+            inline for (0..3) |i| {
+                const xi = roots[i];
+                const xj = roots[(i + 1) % 3];
+                const xk = roots[(i + 2) % 3];
+                // (x_i - a)^2 / x_i rewritten with x_i^3 - 3 x_i + 2a = 0 as
+                // x_i (x_i^2 - 1)^2 / 4, which is regular at a = 0 (x_i = 0).
+                const numer = A.mult(
+                    .promote(0.75),
+                    A.mult(xi, A.powi(A.sub(A.powi(xi, 2), .one), 2)),
+                );
+                coeffs[i] = A.div(numer, A.mult(A.sub(xi, xj), A.sub(xi, xk)));
+            }
+            return .{ .roots = roots, .coeffs = coeffs };
+        }
+    };
+}
+
 /// The Page & Thorne (1974) function f(r) (their eq. 15n), defined in Li et
 /// al. (2005) eq. (D13), for a disc with inner edge `r_in`. The emitted flux
 /// of a zero-torque disc is F = Mdot f / (4 pi r).
@@ -98,34 +133,15 @@ pub fn pageThorneF(comptime T: type, r: T, a: T, r_in: T) T {
     const A = T.Algebra;
     const x = A.sqrt(r);
     const x0 = A.sqrt(r_in);
-
-    // Roots of x^3 - 3x + 2a = 0.
-    const psi = A.div(A.acos(a), .promote(3));
-    const third = std.math.pi / 3.0;
-    const roots = [3]T{
-        A.mult(.promote(2), A.cos(A.sub(psi, .promote(third)))),
-        A.mult(.promote(2), A.cos(A.add(psi, .promote(third)))),
-        A.mult(.promote(-2), A.cos(psi)),
-    };
+    const pt = PageThorneRoots(T).init(a);
 
     var bracket = A.sub(
         A.sub(x, x0),
         A.mult(A.mult(.promote(1.5), a), A.log(A.div(x, x0))),
     );
-
     inline for (0..3) |i| {
-        const xi = roots[i];
-        const xj = roots[(i + 1) % 3];
-        const xk = roots[(i + 2) % 3];
-        // (x_i - a)^2 / x_i rewritten with x_i^3 - 3 x_i + 2a = 0 as
-        // x_i (x_i^2 - 1)^2 / 4, which is regular at a = 0 (x_i = 0).
-        const numer = A.mult(
-            .promote(0.75),
-            A.mult(xi, A.powi(A.sub(A.powi(xi, 2), .one), 2)),
-        );
-        const denom = A.mult(A.sub(xi, xj), A.sub(xi, xk));
-        const log_term = A.log(A.div(A.sub(x, xi), A.sub(x0, xi)));
-        bracket = A.sub(bracket, A.mult(A.div(numer, denom), log_term));
+        const log_term = A.log(A.div(A.sub(x, pt.roots[i]), A.sub(x0, pt.roots[i])));
+        bracket = A.sub(bracket, A.mult(pt.coeffs[i], log_term));
     }
 
     const x2 = A.powi(x, 2);
@@ -159,6 +175,39 @@ pub fn fluxNoReturn(comptime T: type, r: T, a: T, r_in: T, eta: T) T {
     return A.div(
         A.mult(.promote(2.0 / 3.0), A.add(accretion, A.mult(eta, torque))),
         A.add(.one, eta),
+    );
+}
+
+/// Torque parameter eta (eq. 2) equivalent to the ISCO stress parameter
+/// delta_J of Mummery et al. (2024, fullkerr), for a disc with r_in = r_ms.
+///
+/// Outside the ISCO, fullkerr's temperature profile is Page-Thorne with the
+/// boundary term (1 - delta_J) j0 x_I / x, where j0 x_I is the Page-Thorne
+/// bracket at the ISCO without its lower-limit terms,
+///
+///     j0 x_I = x_I - (3a/2) ln x_I - sum_i c_i ln(x_I - x_i).
+///
+/// That is the torque term of eq. (D11) with
+///
+///     eta = delta_J j0 x_I Omega_I / [(1 - E_I)(E_I - Omega_I L_I)],
+///
+/// and with kerrbb's Mdot_eff = (1 + eta) Mdot, where Mdot is fullkerr's
+/// (true) accretion rate. The map is linear in delta_J but depends on the spin
+/// (eta / delta_J = 6.69 at a = 0, 11.6 at 0.9, 37.8 at 0.998).
+pub fn etaFromDeltaJ(comptime T: type, a: T, delta_j: T) T {
+    const A = T.Algebra;
+    const r_isco = iscoRadius(T, a);
+    const x = A.sqrt(r_isco);
+    const pt = PageThorneRoots(T).init(a);
+    var j0_x = A.sub(x, A.mult(A.mult(.promote(1.5), a), A.log(x)));
+    inline for (0..3) |i| {
+        j0_x = A.sub(j0_x, A.mult(pt.coeffs[i], A.log(A.sub(x, pt.roots[i]))));
+    }
+    const orb = Orbit(T).init(r_isco, a);
+    const eps = A.sub(.one, orb.energy);
+    return A.div(
+        A.mult(A.mult(delta_j, j0_x), orb.omega),
+        A.mult(eps, orb.energyFactor()),
     );
 }
 
@@ -293,5 +342,66 @@ test "ISCO derivative is smooth through a = 0" {
         const fd = (iscoRadius(D0, .promote(av + h)).x - iscoRadius(D0, .promote(av - h)).x) / (2 * h);
         try std.testing.expectApproxEqRel(kerrz.KerrMetric(D0).init(.one, .promote(av)).isco.x, r.x, 1e-12);
         try std.testing.expectApproxEqRel(fd, r.dx[0], 1e-6);
+    }
+}
+
+/// fullkerr's (Mummery et al. 2024) temperature-profile shape outside the
+/// ISCO, transcribed from `Tconstants` and `kT_fk` in fullkerr.f90: kT^4 is
+/// proportional to Mdot times this.
+fn fullkerrFlux(r: f64, a: f64, delta_j: f64) f64 {
+    const pi = std.math.pi;
+    const xa = 2 * @cos(std.math.acos(-a) / 3);
+    const xb = 2 * @cos(std.math.acos(-a) / 3 - 2.0 * pi / 3.0);
+    const xg = 2 * @cos(std.math.acos(-a) / 3 - 4.0 * pi / 3.0);
+    const C = struct {
+        fn c(aa: f64, xx: f64) f64 {
+            return (2 * xx - aa * (1 + xx * xx)) / (2 * (1 - xx * xx));
+        }
+    };
+    const br = struct {
+        fn f(aa: f64, x: f64, q: [3]f64) f64 {
+            var s: f64 = 1 - 3 * aa / (2 * x) * @log(x);
+            for (q) |xx| s += C.c(aa, xx) / x * @log(x - xx);
+            return s;
+        }
+    };
+    const roots = [3]f64{ xa, xb, xg };
+    const xI = @sqrt(iscoRadius(D0, .promote(a)).x);
+    const j0 = br.f(a, xI, roots);
+    const x = @sqrt(r);
+    return std.math.pow(f64, r, -3) * (br.f(a, x, roots) - (1 - delta_j) * j0 * xI / x) /
+        (1 - 3 / (x * x) + 2 * a / (x * x * x));
+}
+
+test "delta_J map reproduces fullkerr's profile outside the ISCO" {
+    // (1 + eta) ftilde_0 equals fullkerr's profile shape (both are
+    // normalised to the true accretion rate) at every radius.
+    for ([_]f64{ -0.9, 0.0, 0.5, 0.9, 0.998 }) |a| {
+        const r_isco = iscoRadius(D0, .promote(a));
+        for ([_]f64{ 0.0, 0.01, 0.05, 0.3 }) |dj| {
+            const eta = etaFromDeltaJ(D0, .promote(a), .promote(dj)).x;
+            for ([_]f64{ 1.001, 1.1, 2, 10, 1e2, 1e4 }) |fac| {
+                const r = fac * r_isco.x;
+                const ours = (1 + eta) * fluxNoReturn(D0, .promote(r), .promote(a), r_isco, .promote(eta)).x;
+                try std.testing.expectApproxEqRel(fullkerrFlux(r, a, dj), ours, 1e-9);
+            }
+        }
+    }
+}
+
+test "delta_J map derivatives match finite differences" {
+    const D2 = kerrz.DualNumber(f64, 2);
+    for ([_]f64{ -0.5, 0.0, 0.7, 0.99 }) |a_val| {
+        const a = D2.promote(a_val).diff(0);
+        const dj = D2.promote(0.05).diff(1);
+        const eta = etaFromDeltaJ(D2, a, dj);
+        const h = 1e-6;
+        const F = struct {
+            fn eval(av: f64, dv: f64) f64 {
+                return etaFromDeltaJ(D0, .promote(av), .promote(dv)).x;
+            }
+        };
+        try std.testing.expectApproxEqRel((F.eval(a_val + h, 0.05) - F.eval(a_val - h, 0.05)) / (2 * h), eta.dx[0], 1e-6);
+        try std.testing.expectApproxEqRel(eta.x / 0.05, eta.dx[1], 1e-12);
     }
 }
