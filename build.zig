@@ -115,6 +115,20 @@ pub fn build(b: *std.Build) void {
     const fractions_step = b.step("returning-fractions", "Fates of emitted photons by forward ray tracing");
     fractions_step.dependOn(&b.addRunArtifact(fractions).step);
 
+    const fullkerr_ref = b.addExecutable(.{
+        .name = "fullkerr-reference",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("validation/fullkerr_reference.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kerrzbb", .module = mod }},
+        }),
+    });
+    const run_fullkerr_ref = b.addRunArtifact(fullkerr_ref);
+    if (b.args) |args| run_fullkerr_ref.addArgs(args);
+    const fullkerr_ref_step = b.step("fullkerr-reference", "Plunging-mode spectra on fullkerr's energy grid (see validation/fullkerr_compare.py)");
+    fullkerr_ref_step.dependOn(&run_fullkerr_ref.step);
+
     const ctf_compare = b.addExecutable(.{
         .name = "ctf-compare",
         .root_module = b.createModule(.{

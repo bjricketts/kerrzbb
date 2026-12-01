@@ -393,7 +393,15 @@ Goal: emission from inside the ISCO, following fullkerr (Mummery et al. 2024, MN
   - Cost (ReleaseFast, 200 bins, a, i, Ṁ free, one thread, this VM): kerrbb mode 55 / 90 / 68 ms (new (a, i) value only / with derivatives / cached geometry), plunging mode 82 / 137 / 97 ms.
   - Tests: plunging evaluate equals the spectrum module (1e-14); the 10-parameter plunging Jacobian matches finite differences and its columns do not depend on which others are free; the cache reuses geometry across delta_J and not across the plunging switch; invalid combinations.
 
-Remaining steps: (8) validation against fullkerr; (9) C ABI and bindings.
+- **Validation against fullkerr** (`validation/fullkerr_compare.py`, `validation/fullkerr/driver.f90`, `zig build fullkerr-reference`). Builds fullkerr as released and with the three fixes above (each also restricted to inside or outside the ISCO), and compares N(E_mid) dE on fullkerr's own energy grid (300 log bins, 0.05–75 keV) with r_out = 1000:
+
+      python validation/fullkerr_compare.py --fullkerr ~/path/to/fullkerr --out validation/fullkerr/plots
+
+  Results (2026-12-01; five cases: MAXI J1820 Nu29 parameters, the Fig. 7 disc of Mummery et al. 2024, an i = 75° M33 X-7-like disc, a = 0.9, a = −0.5; "a = 0" is 0.001):
+  - Against fixed fullkerr: total within 0.25 % from 0.5 keV to where the spectrum has fallen by 10⁶ (≤ 0.07 % for the MAXI J1820 case); inside-ISCO component within 0.5 %, outside within 1.2 %. The components differ more than the total because the two codes split image pixels at the ISCO differently.
+  - Against released fullkerr (kerrzbb / fullkerr): inside-ISCO component 1.04–1.10 at 0.5–2 keV, 1.21–1.26 at 5 keV and 1.44–1.81 at 12–20 keV (the `rI` bug lowers c_s,I and the intra-ISCO temperature); total 1.02–1.15 at 5 keV, 1.04–1.37 at 8 keV, 1.08–1.73 at 12–20 keV, i.e. in the band that carries the plunging-region signal. The outer-grid bug adds 0.4–1.2 % at 0.5 keV.
+
+Remaining steps: (9) C ABI and bindings.
 
 fullkerr issues to keep in mind when comparing (as released, built with gfortran 13):
 - `csI` uses an undeclared, uninitialised `rI` (implicitly typed) in the radiation-pressure term; it evaluates as 0. Replacing it with `r_isco` changes c_s,I/c from 1.07e-3 to 1.32e-3 and mid-plunge T_eff by ~3% (a = 0, M = 8.5, ṁ = 0.1, δ_J = 0.05).
