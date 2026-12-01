@@ -17,6 +17,7 @@ const disc = @import("disc.zig");
 const image = @import("image.zig");
 const quadrature = @import("quadrature.zig");
 const returning = @import("returning.zig");
+const plunge = @import("plunge.zig");
 const parallel = @import("parallel.zig");
 
 const D0 = kerrz.DualNumber(f64, 0);
@@ -25,7 +26,8 @@ const D3 = kerrz.DualNumber(f64, 3);
 /// Model parameters, following XSPEC kerrbb where applicable.
 pub fn Params(comptime T: type) type {
     return struct {
-        /// Torque parameter eta >= 0 (eq. 2).
+        /// Torque parameter eta >= 0 (eq. 2). Must be 0 with `plunging`, where
+        /// it follows from delta_J.
         eta: T,
         /// Signed dimensionless spin, 1e-3 <= |a| <= 0.9999.
         a: T,
@@ -33,7 +35,9 @@ pub fn Params(comptime T: type) type {
         incl: T,
         /// Black hole mass in M_sun.
         mass: T,
-        /// Effective accretion rate Mdot_eff = (1 + eta) Mdot in 1e18 g/s.
+        /// Accretion rate in 1e18 g/s: kerrbb's effective rate
+        /// Mdot_eff = (1 + eta) Mdot, or with `plunging` the true rate Mdot
+        /// (as in fullkerr).
         mdot: T,
         /// Distance in kpc.
         distance: T,
@@ -47,6 +51,73 @@ pub fn Params(comptime T: type) type {
         limb_darkening: bool = false,
         /// Self-irradiation (kerrbb `rflag`), Appendix D.
         returning_radiation: bool = false,
+        /// Emission from inside the ISCO (see plunge.zig). Requires eta = 0,
+        /// r_in = null and no returning radiation, and changes the meaning of
+        /// `mdot` to the true accretion rate.
+        plunging: ?plunge.Parameters(T) = null,
+    };
+}
+
+fn checkParams(comptime T: type, params: Params(T)) Error!void {
+    if (params.eta.x < 0 or params.mass.x <= 0 or params.mdot.x <= 0 or
+        params.distance.x <= 0 or params.fcol.x <= 0)
+        return Error.InvalidParameter;
+    if (params.plunging) |pp| {
+        if (!pp.valid() or params.eta.x != 0 or params.r_in != null or params.returning_radiation)
+            return Error.InvalidParameter;
+    }
+}
+
+/// Per-sample emission: the local flux ftilde, and the emitter's weight
+/// (norm N0 w Upsilon, rescaled by the local colour correction) and
+/// x0 = mu / (g ftilde^{1/4}). Null when the sample does not emit.
+fn EmissionModel(comptime T: type) type {
+    const A = T.Algebra;
+    return struct {
+        const Self = @This();
+        params: Params(T),
+        r_in: T,
+        profile: ?returning.Profile(T),
+        plunging: ?plunge.Disc(T),
+        n0: T,
+        mu: T,
+
+        fn init(params: Params(T), r_in: T, profile: ?returning.Profile(T)) Self {
+            const pd: ?plunge.Disc(T) = if (params.plunging) |pp| plunge.Disc(T).init(params.a, r_in, pp) else null;
+            const mdot_eff = if (pd) |d| d.mdotEff(params.mdot) else params.mdot;
+            return .{
+                .params = params,
+                .r_in = r_in,
+                .profile = profile,
+                .plunging = pd,
+                .n0 = A.mult(params.norm, constants.normalisation(T, params.fcol, params.mass, params.distance)),
+                .mu = constants.temperatureScale(T, params.fcol, mdot_eff, params.mass),
+            };
+        }
+
+        fn flux(self: Self, r: T) T {
+            if (self.plunging) |d| return d.flux(r);
+            if (self.profile) |pr| return pr.flux(r);
+            return disc.fluxNoReturn(T, r, self.params.a, self.r_in, self.params.eta);
+        }
+
+        fn emitter(self: Self, area: T, r: T, g: T, cos_em: T) ?struct { f: T, weight: T, x0: T } {
+            const f = self.flux(r);
+            if (!(f.x > 0)) return null;
+            const upsilon: T = if (self.params.limb_darkening)
+                A.add(.promote(0.5), A.mult(.promote(0.75), cos_em))
+            else
+                .one;
+            var weight = A.mult(self.n0, A.mult(area, upsilon));
+            var x0 = A.div(self.mu, A.mult(g, A.sqrt(A.sqrt(f))));
+            if (self.plunging) |d| if (d.fcolInside(r)) |fc| {
+                // N0 ~ fcol^-4 and mu ~ fcol^-1 were set with the disc's fcol.
+                const ratio = A.div(self.params.fcol, fc);
+                weight = A.mult(weight, A.powi(ratio, 4));
+                x0 = A.mult(x0, ratio);
+            };
+            return .{ .f = f, .weight = weight, .x0 = x0 };
+        }
     };
 }
 
@@ -224,9 +295,8 @@ pub fn Spectrum(comptime T: type) type {
             var opts = opts_in;
             opts.image.n_threads = opts.n_threads;
             opts.returning.n_threads = opts.n_threads;
-            if (params.eta.x < 0 or params.mass.x <= 0 or params.mdot.x <= 0 or
-                params.distance.x <= 0 or params.fcol.x <= 0)
-                return Error.InvalidParameter;
+            try checkParams(T, params);
+            opts.image.plunging = params.plunging != null;
 
             // Geometry with slots (a, i, r_in), or plain values.
             const G = if (T.N == 0) D0 else D3;
@@ -311,27 +381,22 @@ pub fn Spectrum(comptime T: type) type {
             r_in: T,
             profile: ?returning.Profile(T),
         ) Error!Self {
-            const A = T.Algebra;
-            const n0 = A.mult(params.norm, constants.normalisation(T, params.fcol, params.mass, params.distance));
-            const mu = constants.temperatureScale(T, params.fcol, params.mdot, params.mass);
+            const model = EmissionModel(T).init(params, r_in, profile);
 
             const emitters = try allocator.alloc(Emitter(T), samples.len);
             errdefer allocator.free(emitters);
             var n_emit: usize = 0;
             for (samples) |smp| {
                 if (smp.weight.x == 0) continue;
-                const r = lift(T, smp.r, params);
-                const f = if (profile) |pr| pr.flux(r) else disc.fluxNoReturn(T, r, params.a, r_in, params.eta);
-                if (!(f.x > 0)) continue;
-                const g = lift(T, smp.g, params);
-                const tau = A.mult(g, A.sqrt(A.sqrt(f)));
-                const upsilon: T = if (params.limb_darkening)
-                    A.add(.promote(0.5), A.mult(.promote(0.75), lift(T, smp.cos_em, params)))
-                else
-                    .one;
-                const x0 = A.div(mu, tau);
+                const em = model.emitter(
+                    lift(T, smp.weight, params),
+                    lift(T, smp.r, params),
+                    lift(T, smp.g, params),
+                    lift(T, smp.cos_em, params),
+                ) orelse continue;
+                const x0 = em.x0;
                 var e: Emitter(T) = .{
-                    .weight = A.mult(n0, A.mult(lift(T, smp.weight, params), upsilon)),
+                    .weight = em.weight,
                     .x0 = x0.x,
                     .dx0 = undefined,
                 };
@@ -527,20 +592,19 @@ pub const ImageSample = extern struct {
 
 /// The B1 image-plane samples for `params`, with each sample's contribution
 /// to N(E). The caller owns the returned slice. Samples are ordered as in
-/// `image.traceImage`: n_theta x n_rho strong-field samples, then n_outer x
-/// n_theta weak-field ones.
+/// `image.traceImage`: n_theta x (n_plunge + n_rho) strong-field samples (no
+/// plunging panel unless `params.plunging` is set), then n_outer x n_theta
+/// weak-field ones.
 pub fn imageSamples(
     allocator: std.mem.Allocator,
     params: Params(D0),
     opts_in: Options,
 ) Error![]ImageSample {
-    const A = D0.Algebra;
     var opts = opts_in;
     opts.image.n_threads = opts.n_threads;
     opts.returning.n_threads = opts.n_threads;
-    if (params.eta.x < 0 or params.mass.x <= 0 or params.mdot.x <= 0 or
-        params.distance.x <= 0 or params.fcol.x <= 0)
-        return Error.InvalidParameter;
+    try checkParams(D0, params);
+    opts.image.plunging = params.plunging != null;
 
     const r_ms = disc.iscoRadius(D0, params.a);
     const r_in: D0 = if (params.r_in) |r| blk: {
@@ -559,8 +623,7 @@ pub fn imageSamples(
         profile = try returning.solve(D0, allocator, kernel, params.eta);
     }
 
-    const n0 = A.mult(params.norm, constants.normalisation(D0, params.fcol, params.mass, params.distance));
-    const mu = constants.temperatureScale(D0, params.fcol, params.mdot, params.mass);
+    const model = EmissionModel(D0).init(params, r_in, profile);
 
     const out = try allocator.alloc(ImageSample, samples.len);
     for (samples, out) |smp, *o| {
@@ -576,12 +639,10 @@ pub fn imageSamples(
             .x0 = std.math.inf(f64),
         };
         if (smp.weight.x == 0) continue;
-        const f = if (profile) |pr| pr.flux(smp.r) else disc.fluxNoReturn(D0, smp.r, params.a, r_in, params.eta);
-        o.flux = f.x;
-        if (!(f.x > 0)) continue;
-        const upsilon: f64 = if (params.limb_darkening) 0.5 + 0.75 * smp.cos_em.x else 1.0;
-        o.weight = n0.x * smp.weight.x * upsilon;
-        o.x0 = mu.x / (smp.g.x * @sqrt(@sqrt(f.x)));
+        o.flux = model.flux(smp.r).x;
+        const em = model.emitter(smp.weight, smp.r, smp.g, smp.cos_em) orelse continue;
+        o.weight = em.weight.x;
+        o.x0 = em.x0.x;
     }
     return out;
 }
@@ -785,4 +846,130 @@ test "image samples reproduce the spectrum and carry image-plane coordinates" {
             try testing.expect(@sqrt(s.alpha * s.alpha + s.beta * s.beta) < 1.01 * test_image.r_break);
         }
     }
+}
+
+fn plungingParams(comptime T: type) Params(T) {
+    var p = defaultParams(T);
+    p.a = .promote(0.3);
+    p.plunging = .{
+        .delta_j = .promote(0.05),
+        .fcol_isco = .promote(2.0),
+        .xi = .promote(0.5),
+        .u_isco = .promote(0.1),
+    };
+    return p;
+}
+
+test "plunging with zero stress reproduces kerrbb with eta = 0" {
+    const edges = [_]f64{ 0.05, 0.3, 1.0, 3.0, 8.0, 20.0 };
+    var ref: [edges.len - 1]D0 = undefined;
+    var out: [edges.len - 1]D0 = undefined;
+    var p = plungingParams(D0);
+    p.plunging.?.delta_j = .zero;
+    try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image });
+    p.plunging = null;
+    try photonFlux(D0, testing.allocator, p, &edges, &ref, .{ .image = test_image });
+    for (ref, out) |r, o| try testing.expectApproxEqRel(r.x, o.x, 1e-13);
+}
+
+test "outside the ISCO, plunging mode is kerrbb with eta(delta_J) and Mdot_eff" {
+    const p = plungingParams(D0);
+    const r_isco = disc.iscoRadius(D0, p.a);
+    var opts: Options = .{ .image = test_image };
+    opts.image.plunging = true;
+    const all = try image.traceImage(D0, testing.allocator, p.a, p.incl, r_isco, opts.image);
+    defer testing.allocator.free(all);
+    var outside: std.ArrayList(image.Sample(D0)) = .empty;
+    defer outside.deinit(testing.allocator);
+    for (all) |s| if (s.r.x >= r_isco.x) try outside.append(testing.allocator, s);
+    try testing.expect(outside.items.len < all.len);
+
+    const eta = disc.etaFromDeltaJ(D0, p.a, p.plunging.?.delta_j);
+    var kbb = p;
+    kbb.plunging = null;
+    kbb.eta = eta;
+    kbb.mdot = .promote((1 + eta.x) * p.mdot.x);
+
+    const s_pl = try Spectrum(D0).fromSamples(D0, testing.allocator, p, opts, outside.items, r_isco, null);
+    defer s_pl.deinit();
+    const s_kbb = try Spectrum(D0).fromSamples(D0, testing.allocator, kbb, opts, outside.items, r_isco, null);
+    defer s_kbb.deinit();
+    const s_all = try Spectrum(D0).fromSamples(D0, testing.allocator, p, opts, all, r_isco, null);
+    defer s_all.deinit();
+    for ([_]f64{ 0.1, 1.0, 3.0, 10.0 }) |E| {
+        try testing.expectApproxEqRel(s_kbb.density(E).x, s_pl.density(E).x, 1e-12);
+        // The plunging region adds flux, most of it at high energy.
+        try testing.expect(s_all.density(E).x > s_pl.density(E).x);
+    }
+    const gain_lo = s_all.density(0.1).x / s_pl.density(0.1).x - 1;
+    const gain_hi = s_all.density(10.0).x / s_pl.density(10.0).x - 1;
+    try testing.expect(gain_hi > 10 * gain_lo);
+}
+
+test "plunging spectrum derivatives match finite differences for every parameter" {
+    const N = 11;
+    const D = kerrz.DualNumber(f64, N);
+    const edges = [_]f64{ 0.1, 0.5, 2.0, 6.0, 15.0 };
+    const n_bins = edges.len - 1;
+    const base = plungingParams(D0);
+    const pp = base.plunging.?;
+    const values = [N]f64{
+        base.a.x,         base.incl.x, base.mass.x, base.mdot.x, base.distance.x, base.fcol.x, 1.3,
+        pp.delta_j.x,     pp.fcol_isco.x, pp.xi.x,  pp.u_isco.x,
+    };
+    const steps = [N]f64{ 3e-4, 3e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4 };
+
+    const Build = struct {
+        fn params(comptime T: type, v: [N]f64, seed: bool) Params(T) {
+            var s: [N]T = undefined;
+            inline for (0..N) |j| {
+                s[j] = .promote(v[j]);
+                if (T.N > 0 and seed) s[j].dx[j % @max(T.N, 1)] = 1;
+            }
+            return .{
+                .eta = .zero, .a = s[0], .incl = s[1], .mass = s[2], .mdot = s[3],
+                .distance = s[4], .fcol = s[5], .norm = s[6], .limb_darkening = true,
+                .plunging = .{ .delta_j = s[7], .fcol_isco = s[8], .xi = s[9], .u_isco = s[10] },
+            };
+        }
+    };
+
+    var dual_out: [n_bins]D = undefined;
+    try photonFlux(D, testing.allocator, Build.params(D, values, true), &edges, &dual_out, .{ .image = test_image });
+
+    for (0..N) |j| {
+        var vp = values;
+        var vm = values;
+        vp[j] += steps[j] * @max(1.0, @abs(values[j]));
+        vm[j] -= steps[j] * @max(1.0, @abs(values[j]));
+        var op: [n_bins]D0 = undefined;
+        var om: [n_bins]D0 = undefined;
+        try photonFlux(D0, testing.allocator, Build.params(D0, vp, false), &edges, &op, .{ .image = test_image });
+        try photonFlux(D0, testing.allocator, Build.params(D0, vm, false), &edges, &om, .{ .image = test_image });
+        for (0..n_bins) |b| {
+            const fd = (op[b].x - om[b].x) / (vp[j] - vm[j]);
+            const scale = @max(@abs(fd), 1e-6 * dual_out[b].x);
+            testing.expectApproxEqAbs(fd, dual_out[b].dx[j], 1e-5 * scale + 1e-12) catch |e| {
+                std.debug.print("parameter {d}, bin {d}: fd {e} dual {e}\n", .{ j, b, fd, dual_out[b].dx[j] });
+                return e;
+            };
+        }
+    }
+}
+
+test "invalid plunging combinations are rejected" {
+    const edges = [_]f64{ 1.0, 2.0 };
+    var out: [1]D0 = undefined;
+    var p = plungingParams(D0);
+    p.eta = .promote(0.1);
+    try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
+    p = plungingParams(D0);
+    p.r_in = .promote(10.0);
+    try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
+    p = plungingParams(D0);
+    p.returning_radiation = true;
+    try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
+    p = plungingParams(D0);
+    p.plunging.?.u_isco = .zero;
+    try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
 }

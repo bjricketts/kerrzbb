@@ -379,7 +379,11 @@ Goal: emission from inside the ISCO, following fullkerr (Mummery et al. 2024, MN
   - Spin and inclination derivatives (including the moving horizon and ISCO contours) match finite differences to ~1e-7.
 - **Not in fullkerr, deferred:** returning radiation from or onto the plunging region. rflag = 1 together with plunging emission must be rejected until then; so must r_in > r_ms.
 
-Remaining steps: (5) spectrum pipeline with a closed-form intra-ISCO profile (Mummery & Balbus 2023 eq. 67, gas pressure) and per-emitter colour correction f₂(r_I/r)^ξ; (6) the intra-ISCO thermodynamic ODE, generic over T; (7) top-level parameters, validation of combinations, cache keys; (8) validation against fullkerr; (9) C ABI and bindings.
+- **Spectrum** (`src/plunge.zig`, `spectrum.Params.plunging`). Parameters as in fullkerr: δ_J, f_col,I (f2), ξ, with `mdot` the true accretion rate (still in 1e18 g/s) and Ṁ_eff = (1 + η(δ_J))Ṁ inside kerrzbb; `eta` must be 0, `r_in` null and rflag off. Inside the ISCO each emitter carries its own colour correction f_col,I(r_I/r)^ξ (weight × (f_col/f_loc)⁴, x0 × f_col/f_loc).
+  - Intra-ISCO profile for now: Mummery & Balbus (2023) eq. 67, F = F_I (r_I/r)⁵ [1 + |u^r|/u_I]^(−5/4), with u_I an extra parameter (`u_isco`). Step 6 replaces it.
+  - Tests: δ_J = 0 reproduces kerrbb with η = 0 (1e-13); restricted to samples outside the ISCO, plunging mode equals kerrbb with η(δ_J) and (1 + η)Ṁ (1e-12); all 11 parameter derivatives match finite differences (1e-5).
+
+Remaining steps: (6) the intra-ISCO thermodynamic ODE, generic over T; (7) top-level parameters, validation of combinations, cache keys; (8) validation against fullkerr; (9) C ABI and bindings.
 
 fullkerr issues to keep in mind when comparing (as released, built with gfortran 13):
 - `csI` uses an undeclared, uninitialised `rI` (implicitly typed) in the radiation-pressure term; it evaluates as 0. Replacing it with `r_isco` changes c_s,I/c from 1.07e-3 to 1.32e-3 and mid-plunge T_eff by ~3% (a = 0, M = 8.5, ṁ = 0.1, δ_J = 0.05).

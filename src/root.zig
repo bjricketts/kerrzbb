@@ -12,6 +12,7 @@ pub const trace_guard = @import("trace_guard.zig");
 pub const image = @import("image.zig");
 pub const spectrum = @import("spectrum.zig");
 pub const returning = @import("returning.zig");
+pub const plunge = @import("plunge.zig");
 pub const kerrbb = @import("kerrbb.zig");
 pub const c_api = @import("c_api.zig");
 
