@@ -389,7 +389,11 @@ Goal: emission from inside the ISCO, following fullkerr (Mummery et al. 2024, MN
   - Against fullkerr's `return_temp` with the `rI` fix (sandbox, not in the repo): T_R agrees to ≤ 5e-4 for (a, M, ṁ, δ_J) = (0, 8.5, 0.1, 0.05) and (0.5, 10, 1, 0.04); 0.3–0.8 % for ṁ = 0.01 and for M = 10⁶, where κ_ff matters at the ISCO (with κ_es-only at the ISCO, as fullkerr, 0.2 %).
   - Mummery et al. (2025) eq. 3 writes the gas-pressure flux with [1 + ε⁻¹(r_I/r − 1)^(3/2)]^(−5/4); eq. A34 of Mummery et al. (2024), and the ODE here, give exponent −1 for the flux (−1/4 for T_R).
 
-Remaining steps: (7) top-level parameters, validation of combinations, cache keys; (8) validation against fullkerr; (9) C ABI and bindings.
+- **Top level** (`kerrbb.zig`). `Params.plunging` (bool) with `delta_j`, `fcol_isco`, `xi`; the `Parameter` enum gains delta_j, fcol_isco, xi after r_in (Jacobian columns and C free-mask bits 0–8 unchanged). `kerrbb_parameters` and `plunging_parameters` are the free sets of each mode; a free parameter outside the mode's set (eta, r_in with plunging; delta_j, fcol_isco, xi without) is `FreeParameterNotUsed` (C status invalid_argument until step 9). Dispatch now covers up to 12 duals: ReleaseSafe library 9.3 → 11.1 MB, cold build 43 → 55 s.
+  - Cost (ReleaseFast, 200 bins, a, i, Ṁ free, one thread, this VM): kerrbb mode 55 / 90 / 68 ms (new (a, i) value only / with derivatives / cached geometry), plunging mode 82 / 137 / 97 ms.
+  - Tests: plunging evaluate equals the spectrum module (1e-14); the 10-parameter plunging Jacobian matches finite differences and its columns do not depend on which others are free; the cache reuses geometry across delta_J and not across the plunging switch; invalid combinations.
+
+Remaining steps: (8) validation against fullkerr; (9) C ABI and bindings.
 
 fullkerr issues to keep in mind when comparing (as released, built with gfortran 13):
 - `csI` uses an undeclared, uninitialised `rI` (implicitly typed) in the radiation-pressure term; it evaluates as 0. Replacing it with `r_isco` changes c_s,I/c from 1.07e-3 to 1.32e-3 and mid-plunge T_eff by ~3% (a = 0, M = 8.5, ṁ = 0.1, δ_J = 0.05).

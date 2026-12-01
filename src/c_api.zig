@@ -66,7 +66,7 @@ fn statusFromError(err: kerrbb.Error) Status {
         error.FreeInnerRadiusWithoutValue => .free_inner_radius_without_value,
         error.SingularSystem => .singular_system,
         error.ContourNotBracketed, error.ContourNotConverged => .contour_failed,
-        error.JacobianSizeMismatch, error.InvalidOptions => .invalid_argument,
+        error.JacobianSizeMismatch, error.InvalidOptions, error.FreeParameterNotUsed => .invalid_argument,
     };
 }
 
