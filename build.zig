@@ -29,6 +29,19 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 
+    // Style linter (tools/lint.zig): `zig build lint [-- FILE|DIR ...]`.
+    const lint_mod = b.createModule(.{
+        .root_source_file = b.path("tools/lint.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const run_lint = b.addRunArtifact(b.addExecutable(.{ .name = "lint", .root_module = lint_mod }));
+    run_lint.setCwd(b.path("."));
+    run_lint.addArgs(b.args orelse &.{"src"});
+    const lint_step = b.step("lint", "Check kerrzbb's style rules (zig build lint -- --help)");
+    lint_step.dependOn(&run_lint.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lint_mod })).step);
+
     const validate = b.addExecutable(.{
         .name = "escape-fraction",
         .root_module = b.createModule(.{
