@@ -132,3 +132,59 @@ end
         end
     end
 end
+
+@testset "Plunging region: ccall wrapper" begin
+    P = (a = 0.3, incl = 55.0, mass = 8.5, mdot = 1.2, distance = 3.0, fcol = 1.7,
+         delta_j = 0.04, fcol_isco = 1.9, xi = 1.5)
+    opts = KerrzBBOptions(n_theta = 48, n_rho = 32, n_outer = 16, n_plunge = 24)
+    flux = kerrzbb_flux(EDGES; P..., plunging = true, options = opts)
+    @test all(>(0), flux)
+    flux2, jac = kerrzbb_flux(EDGES; P..., plunging = true, options = opts,
+                              free = (:xi, :a, :delta_j))
+    @test flux2 == flux
+    # Columns in PARAMETERS order: a, delta_j, xi.
+    h = 1e-5
+    fd = (kerrzbb_flux(EDGES; P..., delta_j = P.delta_j + h, plunging = true, options = opts) .-
+          kerrzbb_flux(EDGES; P..., delta_j = P.delta_j - h, plunging = true, options = opts)) ./ (2h)
+    @test jac[:, 2] ≈ fd rtol = 1e-5
+    # No ISCO stress: plain kerrbb (eta = 0, true = effective accretion rate).
+    @test kerrzbb_flux(EDGES; P..., delta_j = 0.0, plunging = true, options = opts) ≈
+          kerrzbb_flux(EDGES; a = P.a, incl = P.incl, mass = P.mass, mdot = P.mdot,
+                       distance = P.distance, fcol = P.fcol, options = opts) rtol = 1e-12
+    # Mode errors.
+    @test_throws KerrzBB.KerrzBBError kerrzbb_flux(EDGES; P..., eta = 0.1, plunging = true, options = opts)
+    @test_throws KerrzBB.KerrzBBError kerrzbb_flux(EDGES; P..., plunging = true, options = opts, free = (:eta,))
+    @test_throws KerrzBB.KerrzBBError kerrzbb_flux(EDGES; P..., options = opts, free = (:xi,))
+end
+
+@testset "Plunging model derivatives match the Zig Jacobian" begin
+    if !@isdefined(ZIG_PLUNGING_REFERENCE)
+        @warn "ZIG_PLUNGING_REFERENCE not found: run `zig build julia-reference` in $(REPO_ROOT)"
+        @test_skip false
+    else
+        ref = ZIG_PLUNGING_REFERENCE
+        @test KerrzBB.version() == ref.version
+        @test ref.parameters == SpectralFitting.parameter_names(KerrzBBPlungingModel())
+        opts = KerrzBBOptions(; ref.options...)
+        rtol = 1e-8
+        for c in ref.cases
+            @testset "$(c.name)" begin
+                model = KerrzBBPlungingModel(; limb_darkening = c.limb_darkening, options = opts)
+                n_bins = length(c.edges) - 1
+                spectrum(p) = begin
+                    y = zeros(eltype(p), n_bins, 1)
+                    SpectralFitting.invokemodel!(y, c.edges, model, p)
+                    y[:, 1]
+                end
+                @test maximum(abs.(spectrum(c.values) ./ c.flux .- 1)) < rtol
+                J = ForwardDiff.jacobian(spectrum, c.values)
+                @test size(J) == size(c.jacobian)
+                dev = column_deviation(J, c.jacobian)
+                @test dev < rtol
+                cfg = ForwardDiff.JacobianConfig(spectrum, c.values, ForwardDiff.Chunk{4}())
+                @test column_deviation(ForwardDiff.jacobian(spectrum, c.values, cfg), c.jacobian) < rtol
+                @info "Julia vs Zig (plunging)" case = c.name max_column_deviation = dev
+            end
+        end
+    end
+end

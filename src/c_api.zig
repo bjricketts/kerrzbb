@@ -22,6 +22,10 @@ pub const Params = extern struct {
     use_r_in: c_int,
     limb_darkening: c_int,
     returning_radiation: c_int,
+    plunging: c_int,
+    delta_j: f64,
+    fcol_isco: f64,
+    xi: f64,
 };
 
 pub const Options = extern struct {
@@ -39,6 +43,10 @@ pub const Options = extern struct {
     n_threads: usize,
     energy_grid: c_int,
     grid_step: f64,
+    n_plunge: usize,
+    horizon_offset: f64,
+    plunge_alpha: f64,
+    plunge_steps: usize,
 };
 
 pub const Status = enum(c_int) {
@@ -54,6 +62,7 @@ pub const Status = enum(c_int) {
     contour_failed = 8,
     invalid_argument = 9,
     singular_system = 10,
+    free_parameter_not_used = 11,
 };
 
 fn statusFromError(err: kerrbb.Error) Status {
@@ -66,7 +75,10 @@ fn statusFromError(err: kerrbb.Error) Status {
         error.FreeInnerRadiusWithoutValue => .free_inner_radius_without_value,
         error.SingularSystem => .singular_system,
         error.ContourNotBracketed, error.ContourNotConverged => .contour_failed,
-        error.JacobianSizeMismatch, error.InvalidOptions, error.FreeParameterNotUsed => .invalid_argument,
+        // Options are validated before evaluation; InvalidOptions only
+        // remains for combinations the C options cannot express.
+        error.JacobianSizeMismatch, error.InvalidOptions => .invalid_argument,
+        error.FreeParameterNotUsed => .free_parameter_not_used,
     };
 }
 
@@ -79,6 +91,12 @@ fn toOptions(o: Options) kerrbb.Options {
             .r_break = o.r_break,
             .r_out = o.r_out,
             .observer_distance = o.observer_distance,
+            .n_plunge = o.n_plunge,
+            .horizon_offset = o.horizon_offset,
+        },
+        .plunge = .{
+            .alpha = o.plunge_alpha,
+            .n_steps = o.plunge_steps,
         },
         .returning = .{
             .n_radii = o.n_radii,
@@ -97,7 +115,8 @@ fn validOptions(o: Options) bool {
     return o.n_theta >= 4 and o.n_rho >= 2 and o.n_outer >= 2 and o.n_energy >= 1 and
         o.n_energy <= 32 and o.n_radii >= 3 and o.n_psi >= 2 and o.n_chi >= 1 and
         o.r_break > 0 and o.r_out > o.r_break and o.observer_distance > o.r_out and
-        o.r_max > 0 and o.grid_step > 0;
+        o.r_max > 0 and o.grid_step > 0 and o.n_plunge >= 2 and o.horizon_offset > 0.011 and
+        o.plunge_alpha > 0 and o.plunge_steps >= 8;
 }
 
 export fn kzbb_default_options() Options {
@@ -117,6 +136,10 @@ export fn kzbb_default_options() Options {
         .n_threads = d.n_threads,
         .energy_grid = @intFromBool(d.energy_grid),
         .grid_step = d.grid_step,
+        .n_plunge = d.image.n_plunge,
+        .horizon_offset = d.image.horizon_offset,
+        .plunge_alpha = d.plunge.alpha,
+        .plunge_steps = d.plunge.n_steps,
     };
 }
 
@@ -164,6 +187,10 @@ fn prepare(
             .r_in = if (p.use_r_in != 0) p.r_in else null,
             .limb_darkening = p.limb_darkening != 0,
             .returning_radiation = p.returning_radiation != 0,
+            .plunging = p.plunging != 0,
+            .delta_j = p.delta_j,
+            .fcol_isco = p.fcol_isco,
+            .xi = p.xi,
         },
         .free = free,
         .edges = e[0 .. n_bins + 1],
@@ -226,9 +253,11 @@ export fn kzbb_model_evaluate(
 
 pub const ImageSample = spectrum.ImageSample;
 
-/// Number of samples kzbb_image_samples writes for these options.
-export fn kzbb_image_sample_count(options: ?*const Options) usize {
-    const o = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+/// Number of samples kzbb_image_samples writes for these parameters and
+/// options (the plunging panel adds n_theta * n_plunge).
+export fn kzbb_image_sample_count(params: ?*const Params, options: ?*const Options) usize {
+    var o = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+    o.image.plunging = if (params) |p| p.plunging != 0 else false;
     return image.sampleCount(o.image);
 }
 
@@ -241,7 +270,8 @@ export fn kzbb_image_samples(
     const p = params orelse return @intFromEnum(Status.invalid_argument);
     const dst = out orelse return @intFromEnum(Status.invalid_argument);
     if (options) |o| if (!validOptions(o.*)) return @intFromEnum(Status.invalid_argument);
-    const opts = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+    var opts = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+    opts.image.plunging = p.plunging != 0;
     if (capacity < image.sampleCount(opts.image)) return @intFromEnum(Status.invalid_argument);
     if (!(p.incl > 0 and p.incl <= 89)) return @intFromEnum(Status.inclination_out_of_range);
     const D0 = kerrz.DualNumber(f64, 0);
@@ -257,6 +287,11 @@ export fn kzbb_image_samples(
         .r_in = if (p.use_r_in != 0) D0.promote(p.r_in) else null,
         .limb_darkening = p.limb_darkening != 0,
         .returning_radiation = p.returning_radiation != 0,
+        .plunging = if (p.plunging != 0) .{
+            .delta_j = .promote(p.delta_j),
+            .fcol_isco = .promote(p.fcol_isco),
+            .xi = .promote(p.xi),
+        } else null,
     };
     const samples = spectrum.imageSamples(std.heap.c_allocator, sp, opts) catch |err|
         return @intFromEnum(statusFromError(err));
@@ -273,17 +308,18 @@ export fn kzbb_status_string(code: c_int) [*:0]const u8 {
         .spin_out_of_range => "spin outside 1e-3 <= |a| <= 0.9999",
         .inclination_out_of_range => "inclination outside 0 < i <= 89 degrees",
         .inner_radius_below_isco => "r_in is below the marginally stable orbit",
-        .invalid_parameter => "invalid parameter (eta < 0, or a non-positive mass, accretion rate, distance or fcol)",
+        .invalid_parameter => "invalid parameter (eta < 0, a non-positive mass, accretion rate, distance or fcol, or with plunging: eta != 0, use_r_in, returning radiation, delta_j < 0, xi < 0 or fcol_isco <= 0)",
         .free_inner_radius_without_value => "r_in is free but use_r_in is 0",
         .reserved_7 => "unused status code",
         .contour_failed => "ray tracing failed to locate a disc contour (usually |a| < ~0.01 near edge-on)",
-        .invalid_argument => "invalid argument (null pointer, empty energy grid, or bad free mask)",
+        .invalid_argument => "invalid argument (null pointer, empty energy grid, bad free mask, or invalid options)",
         .singular_system => "the returning-radiation linear system is singular",
+        .free_parameter_not_used => "a free parameter has no effect in this mode (eta or r_in with plunging; delta_j, fcol_isco or xi without)",
     };
 }
 
 pub export fn kzbb_version() [*:0]const u8 {
-    return "0.0.1";
+    return "0.1.0";
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +331,7 @@ test "C API evaluates and reports errors" {
     var p: Params = .{
         .eta = 0, .a = 0.9, .incl = 45, .mass = 10, .mdot = 1, .distance = 10,
         .fcol = 1.7, .norm = 1, .r_in = 0, .use_r_in = 0, .limb_darkening = 0, .returning_radiation = 0,
+        .plunging = 0, .delta_j = 0, .fcol_isco = 1.7, .xi = 0,
     };
     var opts = kzbb_default_options();
     opts.n_theta = 48;
@@ -330,4 +367,109 @@ test "C API evaluates and reports errors" {
     try testing.expectEqual(@intFromEnum(Status.spin_out_of_range), kzbb_evaluate(&p, 0, &edges, 2, &flux, null, &opts));
     try testing.expectEqual(@intFromEnum(Status.invalid_argument), kzbb_evaluate(&p, mask, &edges, 2, &flux, null, &opts));
     try testing.expectEqual(@intFromEnum(Status.invalid_argument), kzbb_evaluate(&p, 1 << 20, &edges, 2, &flux, null, &opts));
+}
+
+test "C API plunging mode" {
+    var p: Params = .{
+        .eta = 0, .a = 0.3, .incl = 55, .mass = 8.5, .mdot = 1.2, .distance = 3,
+        .fcol = 1.7, .norm = 1, .r_in = 0, .use_r_in = 0, .limb_darkening = 0, .returning_radiation = 0,
+        .plunging = 1, .delta_j = 0.04, .fcol_isco = 1.9, .xi = 1.5,
+    };
+    var opts = kzbb_default_options();
+    opts.n_theta = 48;
+    opts.n_rho = 32;
+    opts.n_outer = 16;
+    opts.n_plunge = 24;
+    const edges = [_]f64{ 0.5, 2.0, 8.0 };
+    var flux: [2]f64 = undefined;
+    var jac: [6]f64 = undefined;
+    const bit = struct {
+        fn of(par: Parameter) u32 {
+            return @as(u32, 1) << @intFromEnum(par);
+        }
+    }.of;
+    const mask = bit(.a) | bit(.delta_j) | bit(.xi);
+    try testing.expectEqual(@as(c_int, 0), kzbb_evaluate(&p, mask, &edges, 2, &flux, &jac, &opts));
+
+    var ref: [2]f64 = undefined;
+    var ref_jac: [6]f64 = undefined;
+    try kerrbb.evaluate(testing.allocator, .{
+        .a = 0.3, .incl = 55, .mass = 8.5, .mdot = 1.2, .distance = 3,
+        .plunging = true, .delta_j = 0.04, .fcol_isco = 1.9, .xi = 1.5,
+    }, kerrbb.FreeSet.initMany(&.{ .a, .delta_j, .xi }), &edges, &ref, &ref_jac, toOptions(opts));
+    try testing.expectEqualSlices(f64, &ref, &flux);
+    try testing.expectEqualSlices(f64, &ref_jac, &jac);
+
+    // Mode checks reach C as their own status codes.
+    try testing.expectEqual(@intFromEnum(Status.free_parameter_not_used), kzbb_evaluate(&p, bit(.eta), &edges, 2, &flux, &jac, &opts));
+    p.eta = 0.1;
+    try testing.expectEqual(@intFromEnum(Status.invalid_parameter), kzbb_evaluate(&p, 0, &edges, 2, &flux, null, &opts));
+    p.eta = 0;
+    p.plunging = 0;
+    try testing.expectEqual(@intFromEnum(Status.free_parameter_not_used), kzbb_evaluate(&p, bit(.xi), &edges, 2, &flux, &jac, &opts));
+    p.plunging = 1;
+    var bad = opts;
+    bad.horizon_offset = 0.01;
+    try testing.expectEqual(@intFromEnum(Status.invalid_argument), kzbb_evaluate(&p, 0, &edges, 2, &flux, null, &bad));
+    bad = opts;
+    bad.plunge_alpha = 0;
+    try testing.expect(kzbb_model_create(&bad) == null);
+
+    // Image samples include the plunging panel, and sum to the spectrum.
+    const n = kzbb_image_sample_count(&p, &opts);
+    try testing.expectEqual(opts.n_theta * (opts.n_plunge + opts.n_rho + opts.n_outer), n);
+    try testing.expectEqual(opts.n_theta * (opts.n_rho + opts.n_outer), kzbb_image_sample_count(null, &opts));
+    const buf = try testing.allocator.alloc(ImageSample, n);
+    defer testing.allocator.free(buf);
+    try testing.expectEqual(@as(c_int, 0), kzbb_image_samples(&p, &opts, buf.ptr, n));
+    var n_inside: usize = 0;
+    for (buf) |smp| {
+        if (smp.weight > 0 and smp.r < 5.0) n_inside += 1; // r_isco(0.3) = 4.98
+    }
+    try testing.expect(n_inside > opts.n_theta * opts.n_plunge / 2);
+}
+
+test "C header matches the ABI" {
+    const c = @cImport(@cInclude("kerrzbb.h"));
+    inline for (.{
+        .{ Params, c.kzbb_Params },
+        .{ Options, c.kzbb_Options },
+        .{ ImageSample, c.kzbb_ImageSample },
+    }) |pair| {
+        const Z = pair[0];
+        const C = pair[1];
+        try testing.expectEqual(@sizeOf(C), @sizeOf(Z));
+        const fields = @typeInfo(Z).@"struct".fields;
+        try testing.expectEqual(@typeInfo(C).@"struct".fields.len, fields.len);
+        inline for (fields) |f| {
+            try testing.expectEqual(@offsetOf(C, f.name), @offsetOf(Z, f.name));
+            try testing.expectEqual(@sizeOf(@FieldType(C, f.name)), @sizeOf(f.type));
+        }
+    }
+    // Free-mask bits follow the Parameter enum.
+    inline for (.{
+        .{ "eta", c.KZBB_ETA },         .{ "a", c.KZBB_A },               .{ "incl", c.KZBB_INCL },
+        .{ "mass", c.KZBB_MASS },       .{ "mdot", c.KZBB_MDOT },         .{ "distance", c.KZBB_DISTANCE },
+        .{ "fcol", c.KZBB_FCOL },       .{ "norm", c.KZBB_NORM },         .{ "r_in", c.KZBB_R_IN },
+        .{ "delta_j", c.KZBB_DELTA_J }, .{ "fcol_isco", c.KZBB_FCOL_ISCO }, .{ "xi", c.KZBB_XI },
+    }) |pair| {
+        try testing.expectEqual(@as(u32, 1) << @intFromEnum(@field(Parameter, pair[0])), @as(u32, @intCast(pair[1])));
+    }
+    try testing.expectEqual(@as(usize, 12), n_parameters);
+    // Status codes.
+    inline for (.{
+        .{ Status.success, c.KZBB_SUCCESS },
+        .{ Status.out_of_memory, c.KZBB_OUT_OF_MEMORY },
+        .{ Status.spin_out_of_range, c.KZBB_SPIN_OUT_OF_RANGE },
+        .{ Status.inclination_out_of_range, c.KZBB_INCLINATION_OUT_OF_RANGE },
+        .{ Status.inner_radius_below_isco, c.KZBB_INNER_RADIUS_BELOW_ISCO },
+        .{ Status.invalid_parameter, c.KZBB_INVALID_PARAMETER },
+        .{ Status.free_inner_radius_without_value, c.KZBB_FREE_INNER_RADIUS_WITHOUT_VALUE },
+        .{ Status.contour_failed, c.KZBB_CONTOUR_FAILED },
+        .{ Status.invalid_argument, c.KZBB_INVALID_ARGUMENT },
+        .{ Status.singular_system, c.KZBB_SINGULAR_SYSTEM },
+        .{ Status.free_parameter_not_used, c.KZBB_FREE_PARAMETER_NOT_USED },
+    }) |pair| {
+        try testing.expectEqual(@intFromEnum(pair[0]), @as(c_int, @intCast(pair[1])));
+    }
 }

@@ -9,6 +9,10 @@
     flux, jac = model(edges, a=0.9, incl=60, mass=10, mdot=1, distance=10,
                       free=("a", "incl"))
 
+    # With emission from inside the ISCO (fullkerr; mdot is then the true rate):
+    flux = model(edges, a=0.2, incl=35, mass=8.5, mdot=1.0, distance=3,
+                 plunging=True, delta_j=0.04, fcol_isco=1.7, xi=1.7)
+
 The shared library is located from, in order: the `library` argument, the
 KERRZBB_LIBRARY environment variable, and zig-out/lib in the repository.
 Build it with `zig build lib -Doptimize=ReleaseSafe`.
@@ -21,17 +25,28 @@ from pathlib import Path
 
 import numpy as np
 
-__all__ = ["KerrzBB", "KerrzBBError", "PARAMETERS", "IMAGE_FIELDS"]
+__all__ = ["KerrzBB", "KerrzBBError", "PARAMETERS", "KERRBB_PARAMETERS",
+           "PLUNGING_PARAMETERS", "IMAGE_FIELDS"]
 
 #: Parameter names in Jacobian-column order (bit k of the free mask).
-PARAMETERS = ("eta", "a", "incl", "mass", "mdot", "distance", "fcol", "norm", "r_in")
+PARAMETERS = ("eta", "a", "incl", "mass", "mdot", "distance", "fcol", "norm", "r_in",
+              "delta_j", "fcol_isco", "xi")
+#: The parameters that can be free without the plunging region ...
+KERRBB_PARAMETERS = PARAMETERS[:9]
+#: ... and with it.
+PLUNGING_PARAMETERS = ("a", "incl", "mass", "mdot", "distance", "fcol", "norm",
+                       "delta_j", "fcol_isco", "xi")
 
 
 class _Params(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_double) for name in PARAMETERS] + [
+    _fields_ = [(name, ctypes.c_double) for name in PARAMETERS[:9]] + [
         ("use_r_in", ctypes.c_int),
         ("limb_darkening", ctypes.c_int),
         ("returning_radiation", ctypes.c_int),
+        ("plunging", ctypes.c_int),
+        ("delta_j", ctypes.c_double),
+        ("fcol_isco", ctypes.c_double),
+        ("xi", ctypes.c_double),
     ]
 
 
@@ -51,6 +66,10 @@ class _Options(ctypes.Structure):
         ("n_threads", ctypes.c_size_t),
         ("energy_grid", ctypes.c_int),
         ("grid_step", ctypes.c_double),
+        ("n_plunge", ctypes.c_size_t),
+        ("horizon_offset", ctypes.c_double),
+        ("plunge_alpha", ctypes.c_double),
+        ("plunge_steps", ctypes.c_size_t),
     ]
 
 
@@ -87,14 +106,27 @@ def _find_library(explicit=None):
     )
 
 
+def _make_params(eta, a, incl, mass, mdot, distance, fcol, norm, r_in, limb_darkening,
+                 returning_radiation, plunging, delta_j, fcol_isco, xi):
+    return _Params(
+        eta=eta, a=a, incl=incl, mass=mass, mdot=mdot, distance=distance,
+        fcol=fcol, norm=norm, r_in=0.0 if r_in is None else r_in,
+        use_r_in=int(r_in is not None), limb_darkening=int(limb_darkening),
+        returning_radiation=int(returning_radiation), plunging=int(plunging),
+        delta_j=delta_j, fcol_isco=fcol_isco, xi=xi,
+    )
+
+
 class KerrzBB:
     """Callable kerrzbb model with a cache of the ray tracing.
 
     Keyword options override the numerical defaults: n_theta, n_rho, n_outer,
     n_energy, r_break, r_out, observer_distance (image), n_radii, n_psi, n_chi,
     r_max (returning radiation), n_threads (0: one per CPU), energy_grid,
-    grid_step. Calls that change only mass, mdot, distance, fcol, eta or norm
-    reuse the cached ray tracing. An instance is not thread-safe.
+    grid_step, n_plunge, horizon_offset, plunge_alpha, plunge_steps (plunging
+    region). Calls that change only mass, mdot, distance, fcol, eta, norm,
+    delta_j, fcol_isco or xi reuse the cached ray tracing. An instance is not
+    thread-safe.
     """
 
     def __init__(self, library=None, **options):
@@ -123,7 +155,7 @@ class KerrzBB:
         lib.kzbb_status_string.argtypes = [ctypes.c_int]
         lib.kzbb_status_string.restype = ctypes.c_char_p
         lib.kzbb_version.restype = ctypes.c_char_p
-        lib.kzbb_image_sample_count.argtypes = [ctypes.POINTER(_Options)]
+        lib.kzbb_image_sample_count.argtypes = [ctypes.POINTER(_Params), ctypes.POINTER(_Options)]
         lib.kzbb_image_sample_count.restype = ctypes.c_size_t
         lib.kzbb_image_samples.argtypes = [
             ctypes.POINTER(_Params), ctypes.POINTER(_Options),
@@ -152,13 +184,21 @@ class KerrzBB:
 
     def __call__(self, edges, *, a, incl, mass, mdot, distance, eta=0.0, fcol=1.7,
                  norm=1.0, r_in=None, limb_darkening=False,
-                 returning_radiation=False, free=()):
+                 returning_radiation=False, plunging=False, delta_j=0.0,
+                 fcol_isco=1.7, xi=0.0, free=()):
         """Photon flux per bin (photons cm^-2 s^-1) for bin edges in keV.
 
         Returns `flux` if `free` is empty, otherwise `(flux, jacobian)` with
         `jacobian[b, k] = d flux[b] / d free_k`, the columns ordered as in
         PARAMETERS (not as given in `free`). The inclination is in degrees,
         and so is its derivative.
+
+        With `plunging=True` the model includes emission from inside the ISCO
+        (fullkerr, Mummery et al. 2024), parameterised by the ISCO stress
+        `delta_j`, the ISCO colour correction `fcol_isco` and its index `xi`;
+        `mdot` is then the true accretion rate, `eta` must be 0, `r_in` None
+        and `returning_radiation` False. The parameters that can be free are
+        KERRBB_PARAMETERS without plunging and PLUNGING_PARAMETERS with it.
         """
         edges = np.ascontiguousarray(edges, dtype=np.float64)
         if edges.ndim != 1 or edges.size < 2:
@@ -172,12 +212,9 @@ class KerrzBB:
             mask |= 1 << PARAMETERS.index(name)
         n_free = self._lib.kzbb_free_count(mask)
 
-        params = _Params(
-            eta=eta, a=a, incl=incl, mass=mass, mdot=mdot, distance=distance,
-            fcol=fcol, norm=norm, r_in=0.0 if r_in is None else r_in,
-            use_r_in=int(r_in is not None), limb_darkening=int(limb_darkening),
-            returning_radiation=int(returning_radiation),
-        )
+        params = _make_params(eta, a, incl, mass, mdot, distance, fcol, norm, r_in,
+                              limb_darkening, returning_radiation, plunging, delta_j,
+                              fcol_isco, xi)
         flux = np.empty(n_bins)
         jac = np.empty((n_bins, n_free)) if n_free else None
         dp = ctypes.POINTER(ctypes.c_double)
@@ -191,7 +228,8 @@ class KerrzBB:
 
     def image_samples(self, *, a, incl, mass, mdot, distance, eta=0.0, fcol=1.7,
                       norm=1.0, r_in=None, limb_darkening=False,
-                      returning_radiation=False):
+                      returning_radiation=False, plunging=False, delta_j=0.0,
+                      fcol_isco=1.7, xi=0.0):
         """The image-plane samples behind the spectrum, as a structured array.
 
         Fields (see IMAGE_FIELDS): alpha, beta (image plane, r_g), area
@@ -201,17 +239,16 @@ class KerrzBB:
             N(E) = sum_k weight_k E^2 / (exp(x0_k E) - 1)
 
         in photons keV^-1 cm^-2 s^-1; kT_k = 1 / x0_k keV is the observed colour
-        temperature. The first n_theta * n_rho samples form the strong-field
-        polar grid (theta-major), the rest the weak-field region beyond
-        r_break. Uses this object's options; not cached.
+        temperature. The first n_theta * (n_plunge + n_rho) samples form the
+        strong-field polar grid (theta-major; for each angle the n_plunge
+        plunging-region samples come first, only with `plunging`), the rest
+        the weak-field region beyond r_break. Uses this object's options; not
+        cached.
         """
-        params = _Params(
-            eta=eta, a=a, incl=incl, mass=mass, mdot=mdot, distance=distance,
-            fcol=fcol, norm=norm, r_in=0.0 if r_in is None else r_in,
-            use_r_in=int(r_in is not None), limb_darkening=int(limb_darkening),
-            returning_radiation=int(returning_radiation),
-        )
-        n = self._lib.kzbb_image_sample_count(ctypes.byref(self.options))
+        params = _make_params(eta, a, incl, mass, mdot, distance, fcol, norm, r_in,
+                              limb_darkening, returning_radiation, plunging, delta_j,
+                              fcol_isco, xi)
+        n = self._lib.kzbb_image_sample_count(ctypes.byref(params), ctypes.byref(self.options))
         buf = (_ImageSample * n)()
         status = self._lib.kzbb_image_samples(ctypes.byref(params), ctypes.byref(self.options), buf, n)
         if status != 0:

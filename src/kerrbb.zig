@@ -78,7 +78,7 @@ pub const Params = struct {
     /// Colour-correction index inside the ISCO (plunging only), >= 0.
     xi: f64 = 0,
 
-    fn get(self: Params, p: Parameter) f64 {
+    pub fn get(self: Params, p: Parameter) f64 {
         return switch (p) {
             .eta => self.eta,
             .a => self.a,

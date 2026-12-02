@@ -21,6 +21,8 @@ pub fn build(b: *std.Build) void {
         "Only run tests whose name contains this string",
     ) orelse &.{};
     mod.link_libc = true;
+    // For the test that checks include/kerrzbb.h against the extern structs.
+    mod.addIncludePath(b.path("include"));
 
     const tests = b.addTest(.{ .root_module = mod, .filters = test_filters });
     const run_tests = b.addRunArtifact(tests);

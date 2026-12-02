@@ -7,7 +7,8 @@ instead of being read from a precomputed table, and the spectrum comes with
 forward-mode derivatives with respect to every parameter.
 
 Self-irradiation of the disc by returning radiation (kerrbb's `rflag`) is 
-included.
+included. Optionally, so is emission from inside the ISCO (the plunging
+region), following fullkerr (Mummery et al. 2024).
 
 ## Building
 
@@ -47,12 +48,30 @@ Following XSPEC kerrbb: `eta` (torque), `a` (spin), `incl` (degrees), `mass`
 marginally stable orbit), plus the limb-darkening (`lflag`) and
 self-irradiation (`rflag`) switches.
 
+### Plunging region
+
+With `plunging` set, the disc continues inside the ISCO, with fullkerr's
+parameterisation (Mummery, Ingram, Davis & Fabian 2024, MNRAS 531, 366):
+`delta_j` (ISCO stress, which also sets the torque at the ISCO, replacing
+`eta`), `fcol_isco` (colour correction at the ISCO, fullkerr's f2) and `xi`
+(f_col = fcol_isco (r_isco/r)^xi inside the ISCO), with `fcol` the colour
+correction outside it. `mdot` is then the true accretion rate (still in
+1e18 g/s) rather than kerrbb's Mdot_eff = (1 + eta) Mdot. The intra-ISCO
+temperature follows from the adiabatic plunge with gas and radiation pressure
+(Appendix A of that paper), solved on the fly with derivatives in every
+parameter. `eta` must be 0, `r_in` unset and `rflag` off in this mode; the
+free parameters are `a, incl, mass, mdot, distance, fcol, norm, delta_j,
+fcol_isco, xi`. With the two bugs in the published fullkerr fixed (see
+PLAN.md), kerrzbb agrees with it within 0.25 % above 0.5 keV
+(`python validation/fullkerr_compare.py --fullkerr /path/to/fullkerr`).
+
 Supported ranges: 1e-3 <= |a| <= 0.9999 and 0 < i <= 89 degrees. Very small
 spins are excluded because kerrz's geodesic solutions are unreliable there.
 
 The output is the photon flux per energy bin (photons cm^-2 s^-1). The
 Jacobian has one row per bin and one column per free parameter, in the order
-above; the inclination derivative is per degree.
+eta, a, incl, mass, mdot, distance, fcol, norm, r_in, delta_j, fcol_isco, xi;
+the inclination derivative is per degree.
 
 ## Interfaces
 
@@ -65,9 +84,12 @@ above; the inclination derivative is per degree.
       from kerrzbb import KerrzBB
       flux, jac = KerrzBB()(edges, a=0.9, incl=60, mass=10, mdot=1, distance=10,
                             free=("a", "incl"))
+      flux = KerrzBB()(edges, a=0.2, incl=35, mass=8.5, mdot=1, distance=3,
+                       plunging=True, delta_j=0.04, xi=1.7)
 
-- **Julia**: `julia/KerrzBB` provides `kerrzbb_flux` and `KerrzBBModel`, a
-  SpectralFitting.jl additive model. ForwardDiff derivatives are assembled from
+- **Julia**: `julia/KerrzBB` provides `kerrzbb_flux` and two SpectralFitting.jl
+  additive models, `KerrzBBModel` and `KerrzBBPlungingModel` (with the
+  plunging region). ForwardDiff derivatives are assembled from
   kerrzbb's Jacobian. SpectralFitting and its dependencies are in the
   University of Bristol AstroRegistry, and KerrzBB itself is added by path:
 
@@ -77,11 +99,13 @@ above; the inclination derivative is per degree.
       julia> using KerrzBB   # finds ../../zig-out/lib, or set ENV["KERRZBB_LIBRARY"]
 
   Run its tests with `Pkg.test("KerrzBB")`. They include a check that the
-  ForwardDiff derivatives through `KerrzBBModel` and `kerrzbb_flux` equal the
+  ForwardDiff derivatives through both models and `kerrzbb_flux` equal the
   Jacobian from the Zig API, read from `test/zig_reference.jl`. That file is
   regenerated with `zig build julia-reference` (automatically when `zig` is on
   the PATH; set `KERRZBB_SKIP_REGENERATE=1` to use the committed copy).
-- **XSPEC**: `xspec/` holds a local model with the same parameters as kerrbb.
+- **XSPEC**: `xspec/` holds two local models: `kerrzbb`, with the same
+  parameters as kerrbb, and `kerrzbbpl`, with the plunging region
+  (a, i, Mbh, Mdd as the true rate, Dbh, hd, deltaJ, hdI, xi, lflag).
   The library is loaded at run time from `KERRZBB_LIBRARY`, and
   `KERRZBB_THREADS` sets the threads per evaluation:
 

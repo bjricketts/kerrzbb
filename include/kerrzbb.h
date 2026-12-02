@@ -3,6 +3,12 @@
  * around a Kerr black hole (Li et al. 2005, KERRBB), ray traced on the fly
  * with kerrz, with forward-mode derivatives.
  *
+ * Optionally includes emission from inside the ISCO (the plunging region),
+ * as in fullkerr (Mummery et al. 2024): set plunging = 1 and give delta_j,
+ * fcol_isco and xi. In that mode mdot is the true accretion rate (fullkerr's
+ * convention) rather than kerrbb's Mdot_eff = (1 + eta) Mdot, eta must be 0,
+ * use_r_in must be 0 and returning radiation off.
+ *
  * All functions are thread-safe and hold no global state.
  */
 #ifndef KERRZBB_H
@@ -15,13 +21,13 @@
 extern "C" {
 #endif
 
-/* Model parameters (XSPEC kerrbb conventions). */
+/* Model parameters (XSPEC kerrbb conventions, plus the plunging region). */
 typedef struct {
-    double eta;      /* torque parameter, >= 0 */
+    double eta;      /* torque parameter, >= 0 (0 with plunging) */
     double a;        /* spin, 1e-3 <= |a| <= 0.9999 */
     double incl;     /* inclination in degrees, 0 < i <= 89 */
     double mass;     /* black hole mass in M_sun */
-    double mdot;     /* effective accretion rate in 1e18 g/s */
+    double mdot;     /* accretion rate in 1e18 g/s: effective (kerrbb), or true with plunging */
     double distance; /* distance in kpc */
     double fcol;     /* spectral hardening factor */
     double norm;     /* normalisation */
@@ -29,6 +35,10 @@ typedef struct {
     int use_r_in;            /* 0: r_in = marginally stable orbit */
     int limb_darkening;      /* kerrbb lflag */
     int returning_radiation; /* kerrbb rflag: self-irradiation of the disc */
+    int plunging;            /* emission from inside the ISCO (fullkerr) */
+    double delta_j;          /* plunging: ISCO stress parameter, >= 0 */
+    double fcol_isco;        /* plunging: colour correction at the ISCO (fullkerr f2) */
+    double xi;               /* plunging: f_col = fcol_isco (r_isco / r)^xi inside the ISCO, >= 0 */
 } kzbb_Params;
 
 /* Numerical options; obtain defaults with kzbb_default_options(). */
@@ -47,14 +57,20 @@ typedef struct {
     size_t n_threads;         /* threads per evaluation (0: one per CPU) */
     int energy_grid;          /* use an interpolated ln E grid for many narrow bins */
     double grid_step;         /* its step in ln E */
+    size_t n_plunge;          /* plunging: image-plane radii between the horizon and ISCO contours */
+    double horizon_offset;    /* plunging: the image ends at r_+ (1 + horizon_offset), > 0.011 */
+    double plunge_alpha;      /* plunging: viscosity alpha setting the ISCO radial velocity */
+    size_t plunge_steps;      /* plunging: RK4 steps of the intra-ISCO thermodynamics */
 } kzbb_Options;
 
 /* A model with a cache of the ray tracing: repeated calls that change only
- * mass, mdot, distance, fcol, eta or norm skip the ray tracing. A model is not
+ * mass, mdot, distance, fcol, eta, norm, delta_j, fcol_isco or xi skip the
+ * ray tracing. A model is not
  * thread-safe; use one per thread. */
 typedef struct kzbb_Model kzbb_Model;
 
-/* Bits of the free-parameter mask, also the Jacobian column order. */
+/* Bits of the free-parameter mask, also the Jacobian column order. Without
+ * plunging, ETA..R_IN may be free; with plunging, A..NORM and DELTA_J..XI. */
 enum {
     KZBB_ETA = 1u << 0,
     KZBB_A = 1u << 1,
@@ -64,7 +80,10 @@ enum {
     KZBB_DISTANCE = 1u << 5,
     KZBB_FCOL = 1u << 6,
     KZBB_NORM = 1u << 7,
-    KZBB_R_IN = 1u << 8
+    KZBB_R_IN = 1u << 8,
+    KZBB_DELTA_J = 1u << 9,
+    KZBB_FCOL_ISCO = 1u << 10,
+    KZBB_XI = 1u << 11
 };
 
 /* Status codes returned by kzbb_evaluate. */
@@ -79,7 +98,8 @@ enum {
     /* 7 is unused */
     KZBB_CONTOUR_FAILED = 8,
     KZBB_INVALID_ARGUMENT = 9,
-    KZBB_SINGULAR_SYSTEM = 10
+    KZBB_SINGULAR_SYSTEM = 10,
+    KZBB_FREE_PARAMETER_NOT_USED = 11
 };
 
 kzbb_Options kzbb_default_options(void);
@@ -125,15 +145,17 @@ typedef struct {
     double x0;          /* keV^-1; observed colour temperature kT = 1 / x0 keV (inf: no emission) */
 } kzbb_ImageSample;
 
-/* Number of samples kzbb_image_samples writes for these options (NULL: defaults):
- * n_theta * (n_rho + n_outer). */
-size_t kzbb_image_sample_count(const kzbb_Options *options);
+/* Number of samples kzbb_image_samples writes for these parameters and
+ * options (NULL params: no plunging; NULL options: defaults):
+ * n_theta * (n_rho + n_outer), plus n_theta * n_plunge with plunging. */
+size_t kzbb_image_sample_count(const kzbb_Params *params, const kzbb_Options *options);
 
 /*
  * The disc image behind the spectrum: every image-plane sample with its
  * contribution to N(E). Summing N_k(E) over samples gives the model's
- * differential spectrum. Order: n_theta x n_rho strong-field samples
- * (theta-major), then n_outer x n_theta weak-field samples (radius-major).
+ * differential spectrum. Order: for each of n_theta image angles, n_plunge
+ * plunging-region samples (with plunging only) then n_rho disc samples;
+ * then n_outer x n_theta weak-field samples (radius-major).
  * capacity must be at least kzbb_image_sample_count(options).
  */
 int kzbb_image_samples(const kzbb_Params *params, const kzbb_Options *options,
