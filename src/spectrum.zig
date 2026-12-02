@@ -77,8 +77,11 @@ fn checkPlungeOptions(comptime T: type, params: Params(T), opts: Options) Error!
         opts.image.horizon_offset > po.end_offset)) return Error.InvalidOptions;
     if (params.returning_radiation) {
         const ro = opts.returning;
+        // The image's plunging panel must not start inside the kernel's
+        // inner nodes, where the returning flux would read as zero.
         if (!(ro.n_inner >= 3 and ro.n_psi_inner >= 2 and ro.horizon_offset > 0.011 and
-            ro.horizon_offset > po.end_offset)) return Error.InvalidOptions;
+            ro.horizon_offset > po.end_offset and opts.image.horizon_offset >= ro.horizon_offset))
+            return Error.InvalidOptions;
     }
 }
 

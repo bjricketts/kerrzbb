@@ -275,9 +275,12 @@ fn Absorber(comptime T: type) type {
 }
 
 /// Local energy, per unit energy at infinity, of a photon (reduced constants
-/// lambda, eta) at the equatorial point r of gas with four-velocity u, where
-/// the photon's radial momentum has sign s:
-/// u^t - lambda u^phi - s sqrt(R(r)) / Delta u^r.
+/// lambda = L/E, eta = Q/E^2) at the equatorial point r of gas with
+/// four-velocity u: u^t - lambda u^phi - (p_r / E) u^r, with
+/// p_r / E = s sqrt(R(r)) / Delta. Because sqrt(R) is computed from the
+/// reduced constants, s is the sign of p_r / E: the sign of the photon's
+/// radial momentum times the sign of E, which is negative for photons with
+/// negative energy at infinity inside the ergosphere.
 fn localEnergy(comptime T: type, a: T, r: T, lambda: T, eta: T, s: f64, u: kerrz.FourVector(T)) T {
     const A = T.Algebra;
     const r2 = A.powi(r, 2);
@@ -664,11 +667,15 @@ fn KernelRows(comptime T: type) type {
                 }
             } else {
                 // Plunging emitter: local energy per unit energy at infinity.
+                // E < 0 is possible inside the ergosphere; see localEnergy.
+                const sign_e: f64 = if (ray.E.x < 0) -1 else 1;
                 const u_e = kerrz.orbits.plungingFourVelocity(T, c.metric, r_e);
-                const eps_e = localEnergy(T, c.a, r_e, lambda, ray.geod.eta, ray.kr_sign_e, u_e);
-                g_hat = A.div(.one, A.mult(ray.E, eps_e));
-                // No theta velocity: cos theta_e = (sqrt(Q) / r) / E_local.
-                if (c.limb_darkening) cos_e = A.div(A.sqrt(ray.geod.eta), A.mult(r_e, eps_e));
+                const eps_e = localEnergy(T, c.a, r_e, lambda, ray.geod.eta, ray.kr_sign_e * sign_e, u_e);
+                const e_local = A.mult(ray.E, eps_e);
+                g_hat = A.div(.one, e_local);
+                // No theta velocity: cos theta_e = (sqrt(Q) / r) / E_local,
+                // with sqrt(Q) = |E| sqrt(eta).
+                if (c.limb_darkening) cos_e = A.div(A.mult(A.abs(ray.E), A.sqrt(ray.geod.eta)), A.mult(r_e, e_local));
             }
             if (!(g_hat.x > 0)) return;
 
@@ -1356,4 +1363,41 @@ test "plunging region adds returning radiation to the disc" {
         std.debug.print("r/r_isco={d}: F_in gain from the plunging region {d:.3}\n", .{ fac, gain });
         try testing.expect(gain > 0);
     }
+}
+
+test "plunging absorber frame: photons have unit local energy" {
+    // The launch constants of a plunging absorber, put back through
+    // localEnergy with kerrz's plunging velocity, give local energy 1, and
+    // n_z is the comoving vertical direction cosine sqrt(Q) / r. Includes
+    // photons with E < 0 inside the ergosphere, which need sign(E) in the
+    // radial term (a missing sign there was a bug).
+    var worst: f64 = 0;
+    var worst_nz: f64 = 0;
+    var n_neg: usize = 0;
+    var n_all: usize = 0;
+    for ([_]f64{ -0.7, 0.3, 0.95 }) |a_v| {
+        const a: D0 = .promote(a_v);
+        const metric = kerrz.KerrMetric(D0).init(.one, a);
+        const r_h = metric.horizon_radius.x;
+        for ([_]f64{ 0.1, 0.5, 0.95 }) |s| {
+            const r: D0 = .promote(r_h * 1.02 + s * (metric.isco.x - r_h * 1.02));
+            const u = kerrz.orbits.plungingFourVelocity(D0, metric, r);
+            const ab = Absorber(D0).init(metric, r, a, true);
+            for ([_]f64{ 0.05, 0.7, 1.6, 2.5, 3.1 }) |psi| for ([_]f64{ 0.1, 1.0, 2.0, 3.0 }) |chi| {
+                const l = ab.launch(r, .promote(psi), chi);
+                const E = l.E.x;
+                const lam = l.geod.lambda.x;
+                const eta = l.geod.eta.x;
+                // Physical radial sign of the arriving photon: opposite to the backward trace.
+                const s_phys: f64 = -@as(f64, @floatFromInt(l.geod.radial_sign));
+                const sE = std.math.sign(E);
+                const eps = localEnergy(D0, a, r, .promote(lam), .promote(eta), s_phys * sE, u).x;
+                worst = @max(worst, @abs(E * eps - 1));
+                worst_nz = @max(worst_nz, @abs(@abs(E) * @sqrt(eta) / r.x - l.nz.x));
+                if (E < 0) n_neg += 1;
+                n_all += 1;
+            };
+        }
+    }
+    try testing.expect(worst < 1e-8 and worst_nz < 1e-12 and n_neg > 0);
 }

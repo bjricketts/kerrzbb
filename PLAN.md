@@ -411,6 +411,12 @@ Goal: emission from inside the ISCO, following fullkerr (Mummery et al. 2024, MN
   - Cost: the kernel at default resolution takes 0.54 s instead of 0.20 s (a = 0.3, one thread, ReleaseSafe, this VM): 16 more rows, a second ψ panel and a second edge search per (row, χ). It depends only on the spin, so fits that keep a fixed reuse it.
   - Interfaces: C options `n_plunge_radii`, `n_plunge_psi` (appended); XSPEC `kerrzbbpl` gains `rflag` (11 parameters); Python/Julia accept `returning_radiation` with `plunging`; Julia reference gains a plunging + rflag case.
 
+- **Review fixes (2026-12-02).**
+  - Plunging emitters in the returning kernel: the radial term of the emitter's local energy and cos θ_e need sign(E) for photons with negative energy at infinity (inside the ergosphere). Latent: every such backward ray ends at the horizon (0 of 6e5 sampled rays reach the gas), so no result changed bitwise. Covered by a test that rebuilds each launched photon's local energy from kerrz's plunging velocity.
+  - `plunge.iscoState`: the opacity fixed-point iteration maps κ → ~C/κ when free-free dominates and oscillated (δ_J ≲ 1e-5, where the plunging flux is ≲ 1e-7 of the disc's); now damped and iterated to convergence. Spectra against fullkerr unchanged.
+  - Plunging + rflag options must have image `horizon_offset` ≥ returning `horizon_offset` (else samples just above the panel's inner end got F_in = 0).
+  - Not changed: `disc.iscoRadius` lies above kerrz's `metric.isco` by ≤ 1e-13 (relative) at a third of spins; a kernel ray landing in that window would trip kerrz's `r ≤ isco` assertion in `plungingFourVelocity`. kerrz's `velocity()` case-I sign bug cannot reach the image: 0 of 1.8e5 plunging-region image rays are case I.
+
 Possible next steps: tuning `n_plunge`; refitting MAXI J1820+070 with `kerrzbbpl`.
 
 fullkerr issues to keep in mind when comparing (as released, built with gfortran 13):

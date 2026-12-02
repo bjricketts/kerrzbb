@@ -322,7 +322,9 @@ pub fn Disc(comptime T: type) type {
         /// `csI`, whose B term is lost to an uninitialised variable). The root is
         /// unique; Newton's method from c = A^(4/9) + B decreases monotonically
         /// onto it. kappa is iterated to self-consistency with the free-free
-        /// opacity at the resulting density and temperature.
+        /// opacity at the resulting density and temperature. Where free-free
+        /// dominates, the plain iteration maps kappa to ~C / kappa and
+        /// oscillates, so the update is damped (geometric mean of old and new).
         fn iscoState(self: Self, tr4: T) struct { tc: T, eps0: T } {
             const sqrt_alpha = @sqrt(self.opts.alpha);
             const r_i_cgs = A.mult(self.r_isco, self.r_g);
@@ -330,7 +332,7 @@ pub fn Disc(comptime T: type) type {
             var kappa: T = .promote(kappa_es);
             var cs: T = undefined;
             var tc: T = undefined;
-            for (0..8) |_| {
+            for (0..200) |_| {
                 const tq = A.sqrt(A.sqrt(A.mult(A.mult(.promote(3.0 / 8.0), kappa), A.mult(q, tr4))));
                 const coef_a = A.mult(.promote(if (self.opts.gas_pressure) b_gas else 0.0), tq);
                 const coef_b: T = if (self.opts.radiation_pressure) A.div(
@@ -350,7 +352,10 @@ pub fn Disc(comptime T: type) type {
                 tc = A.div(tq, A.sqrt(A.sqrt(cs)));
                 const sigma_i = A.div(q, cs);
                 const h_i = A.div(A.mult(cs, A.powi(r_i_cgs, 2)), self.sqrt_2gmri);
-                kappa = self.opacity(A.div(sigma_i, h_i), tc);
+                const next = self.opacity(A.div(sigma_i, h_i), tc);
+                const done = @abs(next.x / kappa.x - 1) < 1e-14;
+                kappa = A.sqrt(A.mult(kappa, next));
+                if (done) break;
             }
             return .{ .tc = tc, .eps0 = A.mult(.promote(sqrt_alpha / c_light), cs) };
         }
@@ -537,5 +542,25 @@ test "profile derivatives match finite differences" {
                 return e;
             };
         }
+    }
+}
+
+test "ISCO opacity iteration converges where free-free opacity dominates" {
+    // As delta_J -> 0 the ISCO temperature falls and free-free opacity takes
+    // over; the plunging flux must then fall smoothly with delta_J (the
+    // undamped iteration oscillated and left it nearly constant below 1e-8).
+    var prev: f64 = 0;
+    for ([_]f64{ 1e-12, 1e-10, 1e-8, 1e-6, 1e-4 }) |dj| {
+        const d = try Disc(D0).init(testing.allocator, .promote(0.3), disc.iscoRadius(D0, .promote(0.3)), .promote(10), .promote(1.4), .{
+            .delta_j = .promote(dj),
+            .fcol_isco = .promote(1.7),
+            .xi = .zero,
+        }, .{});
+        defer d.deinit();
+        const f = d.flux(.promote(0.8 * d.r_isco.x)).x;
+        try testing.expect(std.math.isFinite(f) and f > 0);
+        // At least ~ delta_J^0.9 per decade pair: well above the stalled 1.02.
+        if (prev > 0) try testing.expect(f / prev > 50);
+        prev = f;
     }
 }
