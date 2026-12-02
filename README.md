@@ -127,5 +127,7 @@ the inclination derivative is per degree.
     zig build compare -- validation/kerrbb_table.json out.json   # against kerrbb's table nodes
     python validation/plot_comparison.py out.json
 
+    python validation/plunging_diagnostics.py                  # plunging region and returning radiation on/off: spectra, profiles, images
+
 For zero torque, kerrzbb agrees with kerrbb's table to about 0.1% without
 self-irradiation and to about 1% with it for a <= 0.9.
