@@ -1,4 +1,4 @@
-//! Observer-plane integration (stage B of PLAN.md).
+//! The disc image: integration over the observer's sky.
 //!
 //! Produces weighted samples {w_k, r_k, g_k, cos_k} such that, for any
 //! function h of the emission radius, redshift and emission angle,
@@ -14,15 +14,16 @@
 //! `orbits.plungingFourVelocity`, Mummery & Balbus 2022) and its redshift comes
 //! from kerrz `redshift.keplerianRedshiftAsymptotic`.
 //!
-//! Two constructions are provided:
+//! Two constructions are provided (the validation/ scripts call them B1 and
+//! B2):
 //!
-//! - `traceImage` (B1, production): a boundary-fitted polar grid on the image
+//! - `traceImage` (production): a boundary-fitted polar grid on the image
 //!   plane. For each image angle the radii of the r_in and r_break contours
 //!   are root-solved, with their parameter derivatives from the implicit
 //!   function theorem, and a Gauss-Legendre rule in log(rho) is placed between
 //!   them. Beyond r_break a weak-field approximation is used. All samples carry
 //!   derivatives with respect to whatever slots `T` holds.
-//! - `tracePixels` (B2, cross-check): a fixed polar pixel grid that keeps rays
+//! - `tracePixels` (cross-check): a fixed polar pixel grid that keeps rays
 //!   landing in [r_in, r_break], plus the same outer region. Values only.
 
 const std = @import("std");
@@ -38,7 +39,8 @@ const NullGeodesic = kerrz.NullGeodesic;
 const D0 = kerrz.DualNumber(f64, 0);
 const D1 = kerrz.DualNumber(f64, 1);
 
-/// kerrz's geodesic solutions are unreliable for |a| below this (PLAN.md §0).
+/// kerrz's geodesic solutions lose accuracy as a -> 0, so smaller spins are
+/// rejected.
 pub const min_abs_spin: f64 = 1e-3;
 pub const max_abs_spin: f64 = 0.9999;
 /// Nearly tangent rays lose precision in kerrz beyond this inclination.
@@ -191,10 +193,10 @@ fn Setup(comptime T: type) type {
         /// Redshift and emission angle for a Keplerian emitter at `r`, from
         /// the constants of motion (eqs. C21, C23): g = (E - Omega L) /
         /// (1 - Omega lambda), cos theta_e = g sqrt(Q) / r.
-        fn emission(self: Self, r: T, lambda: T, eta: T) struct { g: T, cos_em: T } {
+        fn emission(self: Self, r: T, lambda: T, carter: T) struct { g: T, cos_em: T } {
             const orb = disc.Orbit(T).init(r, self.a);
             const g = A.div(orb.energyFactor(), A.sub(.one, A.mult(orb.omega, lambda)));
-            const cos_em = A.div(A.mult(g, A.sqrt(eta)), r);
+            const cos_em = A.div(A.mult(g, A.sqrt(carter)), r);
             return .{ .g = g, .cos_em = cos_em };
         }
     };
@@ -324,11 +326,11 @@ fn outerSamples(
         const r_val = opts.r_break * @exp(u * log_span);
         const r: T = .promote(r_val);
         const dr = r_val * log_span * 0.5 * w[ir];
-        const eta = A.mult(A.sub(A.powi(r, 2), A.powi(s.a, 2)), A.powi(cos_i, 2));
+        const carter = A.mult(A.sub(A.powi(r, 2), A.powi(s.a, 2)), A.powi(cos_i, 2));
         for (0..opts.n_theta) |j| {
             const phi = trapezoidAngle(j, opts.n_theta);
             const lambda = A.mult(A.mult(r, .promote(@cos(phi))), sin_i).neg();
-            const em = s.emission(r, lambda, eta);
+            const em = s.emission(r, lambda, carter);
             out[k] = .{
                 .weight = A.mult(cos_i, .promote(r_val * dr * dphi)),
                 .r = r,
@@ -346,7 +348,7 @@ pub fn sampleCount(opts: Options) usize {
     return opts.n_theta * (strongCount(opts) + opts.n_outer);
 }
 
-/// B1: boundary-fitted image-plane samples. Caller owns the returned slice.
+/// Boundary-fitted image-plane samples. Caller owns the returned slice.
 ///
 /// `a`, `incl` (radians) and `r_in` may carry derivative slots; `r_in` is
 /// usually `disc.iscoRadius(T, a)`, and must be when `opts.plunging` is set.
@@ -462,7 +464,7 @@ pub const PixelOptions = struct {
     base: Options = .{},
 };
 
-/// B2: fixed polar pixel grid (midpoint rule in log(rho) and theta), keeping
+/// Fixed polar pixel grid (midpoint rule in log(rho) and theta), keeping
 /// rays whose first equatorial crossing lies in [r_in, r_break]. Values only.
 /// Caller owns the returned slice; unused entries are dropped.
 pub fn tracePixels(
@@ -592,7 +594,7 @@ test "weak-lensing projected area" {
     }
 }
 
-test "B1 agrees with B2 and converges" {
+test "boundary-fitted image agrees with the pixel grid and converges" {
     for ([_][2]f64{ .{ 0.9, 30 }, .{ 0.9, 75 }, .{ -0.5, 60 }, .{ 0.998, 65.5 } }) |p| {
         const a: D0 = .promote(p[0]);
         const incl: D0 = .promote(deg(p[1]));
@@ -658,7 +660,7 @@ fn plungeProxy(comptime T: type, samples: []const Sample(T), r_isco: f64) T {
     return sum;
 }
 
-test "plunging panel converges and agrees with B2" {
+test "plunging panel converges and agrees with the pixel grid" {
     for ([_][2]f64{ .{ 0.9, 30 }, .{ -0.5, 60 }, .{ 0.1, 85 } }) |p| {
         const a: D0 = .promote(p[0]);
         const incl: D0 = .promote(deg(p[1]));
@@ -683,8 +685,9 @@ test "plunging panel converges and agrees with B2" {
         const v1 = plungeProxy(D0, b1, r_in.x).x;
         const v1f = plungeProxy(D0, b1f, r_in.x).x;
         const v2 = plungeProxy(D0, b2, r_in.x).x;
-        // B1: spectral convergence (1e-9 at moderate inclination, 3e-5 at
-        // 85 deg). B2: first order in the pixel size at the panel edges.
+        // Boundary-fitted grid: spectral convergence (1e-9 at moderate
+        // inclination, 3e-5 at 85 deg). Pixel grid: first order in the pixel
+        // size at the panel edges.
         try testing.expectApproxEqRel(v1f, v1, 1e-4);
         try testing.expectApproxEqRel(v1, v2, 3e-3);
     }

@@ -10,15 +10,15 @@
 //!    and rounding can give k > 1, so `Complete.firstKind` passes 1 - k < 0 to
 //!    Carlson R_F, which reaches `unreachable`. The returning kernel's
 //!    inner-edge bisection converges onto exactly this boundary. Example:
-//!    a = 0.78593, r_a = 3.0235, eta = 26.986, lambda = -1.45763.
+//!    a = 0.78593, r_a = 3.0235, carter = 26.986, lambda = -1.45763.
 //!
 //! 3. Rays starting at a turning point with widely spread roots. A backward
 //!    ray from inside the ergosphere with near-zero energy at infinity has
-//!    huge eta and lambda (roots spanning +-1e6), and when it also starts
+//!    huge carter and lambda (roots spanning +-1e6), and when it also starts
 //!    almost tangentially, rounding puts the start radius above r3, so
 //!    x1^2 = (r31/r32)(r - r2)/(r - r1) exceeds 1 by more than kerrz's
 //!    sqrt(eps) clamp and `radialCache_case_I` fails `|x1| <= 1`. Example:
-//!    a = 0.94322, r_a = 1.99651, eta = 1.22e10, lambda = -1.24e6.
+//!    a = 0.94322, r_a = 1.99651, carter = 1.22e10, lambda = -1.24e6.
 //!    `unsafe` therefore checks every precondition `radialCache` asserts.
 //!
 //! Cancellation in the resolvent cubic:
@@ -30,8 +30,8 @@
 //! assertion `a2 > 0` in `radialCache_case_IV` (a panic in safe builds). The
 //! roots themselves are well defined there; only the formula is unstable.
 //!
-//! This happens on a thin band P(eta, lambda) ~ 0 that any ray can cross, e.g.
-//! a = -0.99978, eta = 5.36e-3, lambda = -1.117 (P = 2.7e-8). Until kerrz
+//! This happens on a thin band P(carter, lambda) ~ 0 that any ray can cross, e.g.
+//! a = -0.99978, carter = 5.36e-3, lambda = -1.117 (P = 2.7e-8). Until kerrz
 //! evaluates w+ from the non-cancelling sign, callers test
 //! `resolventCancels` before tracing and move the ray slightly off the band.
 
@@ -51,13 +51,13 @@ pub const ratio_tolerance = 1e-8;
 /// Relative perturbations tried, in order, to move a ray off the band.
 pub const nudges = [_]f64{ 1e-9, -1e-9, 1e-8, -1e-8, 1e-7, -1e-7, 1e-6, -1e-6, 1e-5, -1e-5, 1e-4, -1e-4, 1e-3, -1e-3 };
 
-/// True if kerrz's radial roots for a ray with reduced constants (eta,
+/// True if kerrz's radial roots for a ray with reduced constants (carter,
 /// lambda) around a black hole of spin a (M = 1) are unreliable. Mirrors the
 /// resolvent in kerrz potentials.zig (`rootsOfRadialPotential`).
-pub fn resolventCancels(a: f64, eta: f64, lambda: f64) bool {
-    const A = a * a - eta - lambda * lambda;
-    const B = 2.0 * (eta + (lambda - a) * (lambda - a));
-    const C = -a * a * eta;
+pub fn resolventCancels(a: f64, carter: f64, lambda: f64) bool {
+    const A = a * a - carter - lambda * lambda;
+    const B = 2.0 * (carter + (lambda - a) * (lambda - a));
+    const C = -a * a * carter;
     const P = -A * A / 12.0 - C;
     const Q = -A / 3.0 * ((A / 6.0) * (A / 6.0) - C) - B * B / 8.0;
     const disc = -4.0 * P * P * P - 27.0 * Q * Q;
@@ -71,7 +71,7 @@ pub fn resolventCancels(a: f64, eta: f64, lambda: f64) bool {
 /// start near a turning point when the roots span many orders of magnitude.
 pub const x_margin = 1e-9;
 
-/// True if kerrz cannot safely trace a ray with reduced constants (eta,
+/// True if kerrz cannot safely trace a ray with reduced constants (carter,
 /// lambda), starting at radius r, around spin a (M = 1). Checks, as kerrz
 /// computes them:
 ///   - resolvent cancellation (`resolventCancels`) and non-finite roots;
@@ -79,10 +79,10 @@ pub const x_margin = 1e-9;
 ///   - the preconditions `radialCache` asserts for that case: |x1| <= 1
 ///     (case I), |x2| <= 1 (II), k < 1 and |x3| < 1 (III), a2 > 0 and
 ///     0 < g0 < 1 (IV), each with a margin.
-pub fn unsafe(a: f64, eta: f64, lambda: f64, r: f64) bool {
-    if (resolventCancels(a, eta, lambda)) return true;
+pub fn unsafe(a: f64, carter: f64, lambda: f64, r: f64) bool {
+    if (resolventCancels(a, carter, lambda)) return true;
     const metric = kerrz.KerrMetric(D0).init(.one, .promote(a));
-    const roots = kerrz.potentials.rootsOfRadialPotential(D0, metric, .promote(eta), .promote(lambda));
+    const roots = kerrz.potentials.rootsOfRadialPotential(D0, metric, .promote(carter), .promote(lambda));
     const rs = [_]@TypeOf(roots.r1){ roots.r1, roots.r2, roots.r3, roots.r4 };
     for (rs) |root| {
         if (!std.math.isFinite(root.real().x) or !std.math.isFinite(root.imag().x)) return true;

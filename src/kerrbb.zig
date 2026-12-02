@@ -9,7 +9,8 @@
 //! takes fullkerr's parameterisation (see plunge.zig): the ISCO stress
 //! delta_J replaces eta, `mdot` is the true accretion rate (still in
 //! 1e18 g/s), and the ISCO colour correction f_col,I and its index xi apply
-//! inside the ISCO. r_in must then be null and returning radiation off.
+//! inside the ISCO. r_in must then be null. With returning radiation the
+//! plunging region also irradiates the disc and is irradiated itself.
 
 const std = @import("std");
 const kerrz = @import("kerrz");
@@ -137,9 +138,10 @@ fn evaluateCached(
 
 /// A model instance that caches the ray tracing between calls. The image
 /// samples depend only on (a, i, r_in, plunging) and the returning-radiation
-/// kernel only on (a, r_in, lflag), so fits that vary M, Mdot, D, fcol, eta,
-/// norm or the plunging-region parameters reuse them. Not thread-safe; use one instance per thread (each call can itself
-/// use `options.n_threads` threads).
+/// kernel only on (a, r_in, lflag, plunging), so fits that vary M, Mdot, D,
+/// fcol, eta, norm or the plunging-region parameters reuse them. Not
+/// thread-safe: use one instance per thread (each call can itself use
+/// `options.n_threads` threads).
 pub const Model = struct {
     allocator: std.mem.Allocator,
     options: Options,
@@ -245,9 +247,14 @@ test "value-only evaluation matches the spectrum module" {
     const D0 = kerrz.DualNumber(f64, 0);
     var ref: [4]D0 = undefined;
     try spectrum.photonFlux(D0, testing.allocator, .{
-        .eta = .promote(p.eta), .a = .promote(p.a), .incl = .promote(std.math.degreesToRadians(p.incl)),
-        .mass = .promote(p.mass), .mdot = .promote(p.mdot), .distance = .promote(p.distance),
-        .fcol = .promote(p.fcol), .norm = .promote(p.norm),
+        .eta = .promote(p.eta),
+        .a = .promote(p.a),
+        .incl = .promote(std.math.degreesToRadians(p.incl)),
+        .mass = .promote(p.mass),
+        .mdot = .promote(p.mdot),
+        .distance = .promote(p.distance),
+        .fcol = .promote(p.fcol),
+        .norm = .promote(p.norm),
     }, &test_edges, &ref, test_opts);
     for (flux, ref) |f, r| try testing.expectApproxEqRel(r.x, f, 1e-14);
 }
@@ -255,15 +262,31 @@ test "value-only evaluation matches the spectrum module" {
 test "full Jacobian matches finite differences" {
     const p = baseParams();
     const free = kerrbb_parameters;
-    const n_free = free.count();
     var flux: [4]f64 = undefined;
     var jac: [4 * 9]f64 = undefined;
     try evaluate(testing.allocator, p, free, &test_edges, &flux, &jac, test_opts);
 
+    try expectJacobianMatchesFiniteDifferences(p, free, test_opts, &flux, &jac, 2e-5, 1e-3);
+}
+
+/// Check the Jacobian `jac` (for `free`, at `p`) against central finite
+/// differences, bin by bin, within rel_tol * max(|fd|, floor * flux). kerrz's
+/// traces carry ~1e-10 noise, so the geometric parameters (a, incl, r_in)
+/// take larger steps.
+fn expectJacobianMatchesFiniteDifferences(
+    p: Params,
+    free: FreeSet,
+    opts: Options,
+    flux: []const f64,
+    jac: []const f64,
+    rel_tol: f64,
+    floor: f64,
+) !void {
+    const n_bins = flux.len;
+    const n_free = free.count();
+    var it = free.iterator();
     var k: usize = 0;
-    var it_full = free.iterator();
-    while (it_full.next()) |par| {
-        // kerrz traces carry ~1e-10 noise; geometric parameters need larger steps.
+    while (it.next()) |par| : (k += 1) {
         const rel: f64 = switch (par) {
             .a, .incl, .r_in => 3e-4,
             else => 1e-5,
@@ -273,19 +296,18 @@ test "full Jacobian matches finite differences" {
         var pm = p;
         setParam(&pp, par, p.get(par) + h);
         setParam(&pm, par, p.get(par) - h);
-        var fp: [4]f64 = undefined;
-        var fm: [4]f64 = undefined;
-        try evaluate(testing.allocator, pp, .initEmpty(), &test_edges, &fp, null, test_opts);
-        try evaluate(testing.allocator, pm, .initEmpty(), &test_edges, &fm, null, test_opts);
-        for (0..4) |b| {
+        var fp: [8]f64 = undefined;
+        var fm: [8]f64 = undefined;
+        try evaluate(testing.allocator, pp, .initEmpty(), &test_edges, fp[0..n_bins], null, opts);
+        try evaluate(testing.allocator, pm, .initEmpty(), &test_edges, fm[0..n_bins], null, opts);
+        for (0..n_bins) |b| {
             const fd = (fp[b] - fm[b]) / (2 * h);
-            const tol = 2e-5 * @max(@abs(fd), 1e-3 * flux[b]);
+            const tol = rel_tol * @max(@abs(fd), floor * flux[b]);
             testing.expectApproxEqAbs(fd, jac[b * n_free + k], tol) catch |err| {
                 std.debug.print("parameter {s}, bin {d}: dual {e} fd {e}\n", .{ @tagName(par), b, jac[b * n_free + k], fd });
                 return err;
             };
         }
-        k += 1;
     }
 }
 
@@ -323,31 +345,7 @@ test "Jacobian with returning radiation matches finite differences" {
     try evaluate(testing.allocator, p0, .initEmpty(), &test_edges, &flux0, null, opts);
     for (flux, flux0) |f, f0| try testing.expect(f > f0);
 
-    var it = free.iterator();
-    var k: usize = 0;
-    while (it.next()) |par| : (k += 1) {
-        const rel: f64 = switch (par) {
-            .a, .incl, .r_in => 3e-4,
-            else => 1e-5,
-        };
-        const h = rel * @max(1.0, @abs(p.get(par)));
-        var pp = p;
-        var pm = p;
-        setParam(&pp, par, p.get(par) + h);
-        setParam(&pm, par, p.get(par) - h);
-        var fp: [4]f64 = undefined;
-        var fm: [4]f64 = undefined;
-        try evaluate(testing.allocator, pp, .initEmpty(), &test_edges, &fp, null, opts);
-        try evaluate(testing.allocator, pm, .initEmpty(), &test_edges, &fm, null, opts);
-        for (0..4) |b| {
-            const fd = (fp[b] - fm[b]) / (2 * h);
-            const tol = 1e-4 * @max(@abs(fd), 1e-2 * flux[b]);
-            testing.expectApproxEqAbs(fd, jac[b * 5 + k], tol) catch |err| {
-                std.debug.print("returning: parameter {s}, bin {d}: dual {e} fd {e}\n", .{ @tagName(par), b, jac[b * 5 + k], fd });
-                return err;
-            };
-        }
-    }
+    try expectJacobianMatchesFiniteDifferences(p, free, opts, &flux, &jac, 1e-4, 1e-2);
 }
 
 test "spin derivative with returning radiation and r_in at the ISCO" {
@@ -441,8 +439,18 @@ test "input validation" {
 
 fn plungingParams() Params {
     return .{
-        .a = 0.3, .incl = 55, .mass = 8.5, .mdot = 1.2, .distance = 3, .fcol = 1.7, .norm = 1.1,
-        .plunging = true, .delta_j = 0.04, .fcol_isco = 1.9, .xi = 1.5, .limb_darkening = true,
+        .a = 0.3,
+        .incl = 55,
+        .mass = 8.5,
+        .mdot = 1.2,
+        .distance = 3,
+        .fcol = 1.7,
+        .norm = 1.1,
+        .plunging = true,
+        .delta_j = 0.04,
+        .fcol_isco = 1.9,
+        .xi = 1.5,
+        .limb_darkening = true,
     };
 }
 
@@ -453,9 +461,15 @@ test "plunging mode matches the spectrum module" {
     const D0 = kerrz.DualNumber(f64, 0);
     var ref: [4]D0 = undefined;
     try spectrum.photonFlux(D0, testing.allocator, .{
-        .eta = .zero, .a = .promote(p.a), .incl = .promote(std.math.degreesToRadians(p.incl)),
-        .mass = .promote(p.mass), .mdot = .promote(p.mdot), .distance = .promote(p.distance),
-        .fcol = .promote(p.fcol), .norm = .promote(p.norm), .limb_darkening = true,
+        .eta = .zero,
+        .a = .promote(p.a),
+        .incl = .promote(std.math.degreesToRadians(p.incl)),
+        .mass = .promote(p.mass),
+        .mdot = .promote(p.mdot),
+        .distance = .promote(p.distance),
+        .fcol = .promote(p.fcol),
+        .norm = .promote(p.norm),
+        .limb_darkening = true,
         .plunging = .{ .delta_j = .promote(p.delta_j), .fcol_isco = .promote(p.fcol_isco), .xi = .promote(p.xi) },
     }, &test_edges, &ref, test_opts);
     for (flux, ref) |f, r| try testing.expectApproxEqRel(r.x, f, 1e-14);
@@ -469,31 +483,7 @@ test "plunging Jacobian matches finite differences" {
     var jac: [4 * 10]f64 = undefined;
     try evaluate(testing.allocator, p, free, &test_edges, &flux, &jac, test_opts);
 
-    var it = free.iterator();
-    var k: usize = 0;
-    while (it.next()) |par| : (k += 1) {
-        const rel: f64 = switch (par) {
-            .a, .incl => 3e-4,
-            else => 1e-5,
-        };
-        const h = rel * @max(1.0, @abs(p.get(par)));
-        var pp = p;
-        var pm = p;
-        setParam(&pp, par, p.get(par) + h);
-        setParam(&pm, par, p.get(par) - h);
-        var fp: [4]f64 = undefined;
-        var fm: [4]f64 = undefined;
-        try evaluate(testing.allocator, pp, .initEmpty(), &test_edges, &fp, null, test_opts);
-        try evaluate(testing.allocator, pm, .initEmpty(), &test_edges, &fm, null, test_opts);
-        for (0..4) |b| {
-            const fd = (fp[b] - fm[b]) / (2 * h);
-            const tol = 2e-5 * @max(@abs(fd), 1e-3 * flux[b]);
-            testing.expectApproxEqAbs(fd, jac[b * n_free + k], tol) catch |err| {
-                std.debug.print("plunging: parameter {s}, bin {d}: dual {e} fd {e}\n", .{ @tagName(par), b, jac[b * n_free + k], fd });
-                return err;
-            };
-        }
-    }
+    try expectJacobianMatchesFiniteDifferences(p, free, test_opts, &flux, &jac, 2e-5, 1e-3);
 
     // Columns do not depend on which other parameters are free.
     const subset = FreeSet.initMany(&.{ .a, .delta_j, .xi });
@@ -547,7 +537,6 @@ test "plunging Jacobian with returning radiation matches finite differences" {
     p.returning_radiation = true;
     const opts: Options = .{ .image = test_opts.image, .returning = .{ .n_radii = 24, .n_psi = 24, .n_chi = 12, .n_inner = 12, .n_psi_inner = 16 } };
     const free = plunging_parameters;
-    const n_free = free.count();
     var flux: [4]f64 = undefined;
     var jac: [4 * 10]f64 = undefined;
     try evaluate(testing.allocator, p, free, &test_edges, &flux, &jac, opts);
@@ -559,29 +548,5 @@ test "plunging Jacobian with returning radiation matches finite differences" {
     try evaluate(testing.allocator, p0, .initEmpty(), &test_edges, &flux0, null, opts);
     for (flux, flux0) |f, f0| try testing.expect(f > f0);
 
-    var it = free.iterator();
-    var k: usize = 0;
-    while (it.next()) |par| : (k += 1) {
-        const rel: f64 = switch (par) {
-            .a, .incl => 3e-4,
-            else => 1e-5,
-        };
-        const h = rel * @max(1.0, @abs(p.get(par)));
-        var pp = p;
-        var pm = p;
-        setParam(&pp, par, p.get(par) + h);
-        setParam(&pm, par, p.get(par) - h);
-        var fp: [4]f64 = undefined;
-        var fm: [4]f64 = undefined;
-        try evaluate(testing.allocator, pp, .initEmpty(), &test_edges, &fp, null, opts);
-        try evaluate(testing.allocator, pm, .initEmpty(), &test_edges, &fm, null, opts);
-        for (0..4) |b| {
-            const fd = (fp[b] - fm[b]) / (2 * h);
-            const tol = 1e-4 * @max(@abs(fd), 1e-2 * flux[b]);
-            testing.expectApproxEqAbs(fd, jac[b * n_free + k], tol) catch |err| {
-                std.debug.print("plunging + rflag: parameter {s}, bin {d}: dual {e} fd {e}\n", .{ @tagName(par), b, jac[b * n_free + k], fd });
-                return err;
-            };
-        }
-    }
+    try expectJacobianMatchesFiniteDifferences(p, free, opts, &flux, &jac, 1e-4, 1e-2);
 }

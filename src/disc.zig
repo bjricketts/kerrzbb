@@ -9,7 +9,10 @@ const std = @import("std");
 const kerrz = @import("kerrz");
 
 /// Circular equatorial (Keplerian) orbit quantities at radius `r`
-/// (Bardeen, Press & Teukolsky 1972; Page & Thorne 1974).
+/// (Bardeen, Press & Teukolsky 1972; Page & Thorne 1974), with x = sqrt(r):
+///
+///     Omega = 1 / (x^3 + a),
+///     E = (x^3 - 2x + a) / D,    L = (x^4 - 2a x + a^2) / D,    D = x^(3/2) sqrt(x^3 - 3x + 2a).
 pub fn Orbit(comptime T: type) type {
     const A = T.Algebra;
     return struct {
@@ -156,12 +159,19 @@ pub fn pageThorneF(comptime T: type, r: T, a: T, r_in: T) T {
 /// without returning radiation (eq. D11). `eta` is the torque parameter of
 /// eq. (2) and Mdot_eff = (1 + eta) Mdot. Large-r limits: r^-3 for eta = 0 and
 /// r^-7/2 for eta -> infinity.
+///
+///     ftilde_0(r) = (2/3) [ f(r) / r + eta T(r) ] / (1 + eta),
+///     T(r) = [(1 - E_in) (E - Omega L)_in / Omega_in] (-dOmega/dr) / [r (E - Omega L)^2],
+///
+/// where f is `pageThorneF` (the zero-torque disc) and T(r) carries the work
+/// done by the torque at the inner edge.
 pub fn fluxNoReturn(comptime T: type, r: T, a: T, r_in: T, eta: T) T {
     const A = T.Algebra;
     const orb = Orbit(T).init(r, a);
     const f = pageThorneF(T, r, a, r_in);
     const accretion = A.div(f, r);
 
+    // T(r): the torque term.
     const orb_in = Orbit(T).init(r_in, a);
     const eps_in = A.sub(.one, orb_in.energy);
     const torque = A.div(

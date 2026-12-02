@@ -61,9 +61,9 @@ fn writeCases(
     try w.print("const {s} = (\n    version = \"{s}\",\n", .{ name, std.mem.span(kbb.c_api.kzbb_version()) });
     const o = options;
     try w.print("    options = (n_theta = {d}, n_rho = {d}, n_outer = {d}, n_energy = {d}, r_break = {e}, r_out = {e}, observer_distance = {e}, n_radii = {d}, n_psi = {d}, n_chi = {d}, r_max = {e}, n_threads = {d}, energy_grid = {d}, grid_step = {e}, n_plunge = {d}, n_plunge_radii = {d}, n_plunge_psi = {d}),\n", .{
-        o.image.n_theta, o.image.n_rho,     o.image.n_outer,   o.n_energy,           o.image.r_break, o.image.r_out,
-        o.image.observer_distance, o.returning.n_radii, o.returning.n_psi, o.returning.n_chi, o.returning.r_max, o.n_threads,
-        @intFromBool(o.energy_grid), o.grid_step, o.image.n_plunge, o.returning.n_inner, o.returning.n_psi_inner,
+        o.image.n_theta,             o.image.n_rho,       o.image.n_outer,   o.n_energy,          o.image.r_break,         o.image.r_out,
+        o.image.observer_distance,   o.returning.n_radii, o.returning.n_psi, o.returning.n_chi,   o.returning.r_max,       o.n_threads,
+        @intFromBool(o.energy_grid), o.grid_step,         o.image.n_plunge,  o.returning.n_inner, o.returning.n_psi_inner,
     });
     try w.writeAll("    parameters = (");
     for (order, 0..) |param, k| {

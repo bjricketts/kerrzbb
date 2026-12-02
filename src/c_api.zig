@@ -59,7 +59,7 @@ pub const Status = enum(c_int) {
     inner_radius_below_isco = 4,
     invalid_parameter = 5,
     free_inner_radius_without_value = 6,
-    /// Reserved (formerly: returning radiation not implemented).
+    /// Reserved: not used.
     reserved_7 = 7,
     contour_failed = 8,
     invalid_argument = 9,
@@ -336,9 +336,22 @@ const testing = std.testing;
 
 test "C API evaluates and reports errors" {
     var p: Params = .{
-        .eta = 0, .a = 0.9, .incl = 45, .mass = 10, .mdot = 1, .distance = 10,
-        .fcol = 1.7, .norm = 1, .r_in = 0, .use_r_in = 0, .limb_darkening = 0, .returning_radiation = 0,
-        .plunging = 0, .delta_j = 0, .fcol_isco = 1.7, .xi = 0,
+        .eta = 0,
+        .a = 0.9,
+        .incl = 45,
+        .mass = 10,
+        .mdot = 1,
+        .distance = 10,
+        .fcol = 1.7,
+        .norm = 1,
+        .r_in = 0,
+        .use_r_in = 0,
+        .limb_darkening = 0,
+        .returning_radiation = 0,
+        .plunging = 0,
+        .delta_j = 0,
+        .fcol_isco = 1.7,
+        .xi = 0,
     };
     var opts = kzbb_default_options();
     opts.n_theta = 48;
@@ -378,9 +391,22 @@ test "C API evaluates and reports errors" {
 
 test "C API plunging mode" {
     var p: Params = .{
-        .eta = 0, .a = 0.3, .incl = 55, .mass = 8.5, .mdot = 1.2, .distance = 3,
-        .fcol = 1.7, .norm = 1, .r_in = 0, .use_r_in = 0, .limb_darkening = 0, .returning_radiation = 0,
-        .plunging = 1, .delta_j = 0.04, .fcol_isco = 1.9, .xi = 1.5,
+        .eta = 0,
+        .a = 0.3,
+        .incl = 55,
+        .mass = 8.5,
+        .mdot = 1.2,
+        .distance = 3,
+        .fcol = 1.7,
+        .norm = 1,
+        .r_in = 0,
+        .use_r_in = 0,
+        .limb_darkening = 0,
+        .returning_radiation = 0,
+        .plunging = 1,
+        .delta_j = 0.04,
+        .fcol_isco = 1.9,
+        .xi = 1.5,
     };
     var opts = kzbb_default_options();
     opts.n_theta = 48;
@@ -401,8 +427,15 @@ test "C API plunging mode" {
     var ref: [2]f64 = undefined;
     var ref_jac: [6]f64 = undefined;
     try kerrbb.evaluate(testing.allocator, .{
-        .a = 0.3, .incl = 55, .mass = 8.5, .mdot = 1.2, .distance = 3,
-        .plunging = true, .delta_j = 0.04, .fcol_isco = 1.9, .xi = 1.5,
+        .a = 0.3,
+        .incl = 55,
+        .mass = 8.5,
+        .mdot = 1.2,
+        .distance = 3,
+        .plunging = true,
+        .delta_j = 0.04,
+        .fcol_isco = 1.9,
+        .xi = 1.5,
     }, kerrbb.FreeSet.initMany(&.{ .a, .delta_j, .xi }), &edges, &ref, &ref_jac, toOptions(opts));
     try testing.expectEqualSlices(f64, &ref, &flux);
     try testing.expectEqualSlices(f64, &ref_jac, &jac);
@@ -455,9 +488,9 @@ test "C header matches the ABI" {
     }
     // Free-mask bits follow the Parameter enum.
     inline for (.{
-        .{ "eta", c.KZBB_ETA },         .{ "a", c.KZBB_A },               .{ "incl", c.KZBB_INCL },
-        .{ "mass", c.KZBB_MASS },       .{ "mdot", c.KZBB_MDOT },         .{ "distance", c.KZBB_DISTANCE },
-        .{ "fcol", c.KZBB_FCOL },       .{ "norm", c.KZBB_NORM },         .{ "r_in", c.KZBB_R_IN },
+        .{ "eta", c.KZBB_ETA },         .{ "a", c.KZBB_A },                 .{ "incl", c.KZBB_INCL },
+        .{ "mass", c.KZBB_MASS },       .{ "mdot", c.KZBB_MDOT },           .{ "distance", c.KZBB_DISTANCE },
+        .{ "fcol", c.KZBB_FCOL },       .{ "norm", c.KZBB_NORM },           .{ "r_in", c.KZBB_R_IN },
         .{ "delta_j", c.KZBB_DELTA_J }, .{ "fcol_isco", c.KZBB_FCOL_ISCO }, .{ "xi", c.KZBB_XI },
     }) |pair| {
         try testing.expectEqual(@as(u32, 1) << @intFromEnum(@field(Parameter, pair[0])), @as(u32, @intCast(pair[1])));

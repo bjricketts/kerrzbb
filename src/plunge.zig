@@ -1,41 +1,42 @@
-//! Emission from inside the ISCO (the plunging region), following fullkerr
-//! (Mummery, Ingram, Davis & Fabian 2024, MNRAS 531, 366, Appendix A; built on
-//! Mummery & Balbus 2022, 2023).
+//! Emission from inside the ISCO: the plunging region.
 //!
-//! The disc is parameterised by the ISCO stress parameter delta_J and the
-//! true accretion rate Mdot, as in fullkerr. Outside the ISCO the emission is
-//! kerrbb's with eta = eta(delta_J, a) (`disc.etaFromDeltaJ`) and
-//! Mdot_eff = (1 + eta) Mdot. Inside the ISCO the flow plunges on the ISCO
-//! geodesic and evolves adiabatically (eq. A24),
+//! Model: Mummery, Ingram, Davis & Fabian (2024, MNRAS 531, 366; "M24"),
+//! Appendix A, built on Mummery & Balbus (2022, 2023). Notation follows M24,
+//! with r_I = r_isco and lengths in r_g = GM/c^2 unless marked cgs.
 //!
-//!     de/dr - (P + e)/rho drho/dr = 0,
+//! Parameters. The disc is set by the ISCO stress delta_J and the true
+//! accretion rate Mdot (M24's parameterisation). Outside the ISCO this is
+//! kerrbb's disc with torque eta(delta_J) (`disc.etaFromDeltaJ`) and
+//! Mdot_eff = (1 + eta) Mdot.
 //!
-//! closed by (A25-A32): vertical hydrostatic equilibrium with the plunging
-//! vertical gravity, H = c_s r^2 / sqrt(2 G M r_I); rho = Sigma / H;
-//! P = rho k T_c / (mu m_p) + a T_c^4 / 3; e = 3/2 P_gas + 3 P_rad;
-//! Sigma = Mdot / (2 pi r |U^r|) with
-//! |U^r| = c sqrt(2 r_g / (3 r_I)) (r_I/r - 1)^(3/2) + alpha^(1/2) c_s,I;
-//! and the radiative temperature from T_c^4 = (3 kappa Sigma / 8) T_R^4.
-//! This is solved for the central temperature T_c(r) from the ISCO inwards.
+//! Inside the ISCO the gas falls on the ISCO geodesic and evolves
+//! adiabatically (M24 eq. A24),
 //!
-//! Choices, and where they differ from the fullkerr code:
-//! - kappa = kappa_es + kappa_ff (Kramers), as in fullkerr's code.
-//! - At the ISCO, c_s,I and T_c,I follow from T_R,I (the outer disc's value)
-//!   self-consistently with the full opacity, by a fixed-point iteration.
-//!   fullkerr uses kappa_es alone there, so its T_R jumps slightly at the ISCO
-//!   (0.06-0.6 % in the cases tried).
-//! - The radiation-pressure term of the c_s,I equation is included. In
-//!   fullkerr it multiplies an undeclared, uninitialised variable `rI`, which
-//!   evaluates as 0.
-//! - The ODE is integrated with RK4 in y = sqrt(r_I/r - 1), which removes the
-//!   sqrt singularity of the plunging velocity at the ISCO, on a grid
-//!   clustered towards the ISCO, and interpolated with cubic Hermite
-//!   polynomials. fullkerr uses 10^4 Euler steps with finite-difference
-//!   partial derivatives and linear interpolation.
-//! - Everything is generic over the dual-number type, so the profile carries
-//!   derivatives with respect to a, M, Mdot and delta_J.
+//!     de = h drho,    h = (P + e) / rho,
 //!
-//! Colour correction inside the ISCO: f_col = f_col,I (r_I/r)^xi (eq. 24).
+//! with gas and radiation pressure (A25-A28),
+//!
+//!     P = rho b T_c + a T_c^4 / 3,    e = (3/2) rho b T_c + a T_c^4,    b = k_B / (mu m_p),
+//!
+//! vertical balance in the plunging gravity (A29), rho = Sigma / H with
+//! H = c_s r^2 / sqrt(2 G M r_I), mass conservation (A30-A32),
+//!
+//!     Sigma = Mdot / (2 pi r |U^r|),    |U^r| = c sqrt(2 / (3 r_I)) (r_I/r - 1)^(3/2) + alpha^(1/2) c_s,I,
+//!
+//! and the surface temperature T_R from T_c^4 = (3 kappa Sigma / 8) T_R^4 with
+//! kappa = kappa_es + kappa_ff (Kramers). The emitted flux is sigma T_R^4.
+//!
+//! Method. The ODE for T_c is integrated inwards from the ISCO with RK4 in
+//! y = sqrt(r_I/r - 1), which removes the square-root singularity of U^r at
+//! the ISCO, on a grid clustered towards the ISCO, and interpolated with
+//! cubic Hermite polynomials. At the ISCO, c_s,I and T_c,I follow from the
+//! outer disc's T_R by solving the closure of M24 including its
+//! radiation-pressure term (the published fullkerr code drops it), with
+//! kappa self-consistent. Everything is generic over the
+//! dual-number type, so the profile carries derivatives in a, M, Mdot and
+//! delta_J.
+//!
+//! Colour correction inside the ISCO: f_col = f_col,I (r_I/r)^xi (M24 eq. 24).
 
 const std = @import("std");
 const kerrz = @import("kerrz");
@@ -237,7 +238,7 @@ pub fn Disc(comptime T: type) type {
             );
         }
 
-        /// K = Sigma sqrt(2 G M r_I) / r^2, so that rho = K / c_s and
+        /// K = Sigma sqrt(2 G M r_I) / r^2 (cgs), so that rho = K / c_s and
         /// P = K c_s.
         fn kFactor(self: Self, y: T) T {
             return A.div(A.mult(self.surfaceDensity(y), self.sqrt_2gmri), A.powi(self.radiusCgs(y), 2));
@@ -245,13 +246,17 @@ pub fn Disc(comptime T: type) type {
 
         const State = struct { cs: T, rho: T };
 
-        /// Sound speed from K c^2 - P_rad c - K b T = 0.
-        fn state(self: Self, kk: T, tc: T) State {
-            const prad = self.pRad(tc);
-            const bt = self.bT(tc);
-            const disc4 = A.add(A.powi(prad, 2), A.mult(.promote(4), A.mult(A.powi(kk, 2), bt)));
-            const cs = A.div(A.add(prad, A.sqrt(disc4)), A.mult(.promote(2), kk));
-            return .{ .cs = cs, .rho = A.div(kk, cs) };
+        /// Sound speed and density at K and T_c. With rho = K / c_s and
+        /// P = K c_s, P = rho b T_c + P_rad becomes
+        ///
+        ///     K c_s^2 - P_rad c_s - K b T_c = 0,
+        ///     c_s = (P_rad + sqrt(P_rad^2 + 4 K^2 b T_c)) / (2 K).
+        fn state(self: Self, k: T, tc: T) State {
+            const p_rad = self.pRad(tc);
+            const b_tc = self.bT(tc);
+            const discriminant = A.add(A.powi(p_rad, 2), A.mult(.promote(4), A.mult(A.powi(k, 2), b_tc)));
+            const cs = A.div(A.add(p_rad, A.sqrt(discriminant)), A.mult(.promote(2), k));
+            return .{ .cs = cs, .rho = A.div(k, cs) };
         }
 
         fn pRad(self: Self, tc: T) T {
@@ -271,60 +276,76 @@ pub fn Disc(comptime T: type) type {
             return A.add(.promote(kappa_es), A.div(A.mult(.promote(kappa_ff0), rho), t72));
         }
 
-        /// d T_c / d y from the adiabatic condition, with K(x) the only
-        /// explicit radius dependence of e and rho.
+        /// dT_c/dy from the adiabatic condition de = h drho.
+        ///
+        /// All the radius dependence of e and rho is in K = Sigma sqrt(2GM r_I) / r^2,
+        /// so with e(K, T_c) and rho(K, T_c),
+        ///
+        ///     dT_c/dK = -(de/dK - h drho/dK) / (de/dT_c - h drho/dT_c),
+        ///
+        /// where c_s(K, T_c) enters through F = K c_s^2 - (a T_c^4/3) c_s - K b T_c = 0,
+        /// so dc_s/dK = -F_K / F_c and dc_s/dT_c = -F_T / F_c. With x = y^2 = r_I/r - 1,
+        /// K is proportional to 1 / (r^3 |U^r|), and
+        ///
+        ///     dT_c/dy = dT_c/dK  K  (d ln K / dx)  2y,
+        ///     d ln K / dx = 3 / (1 + x) - (3/2) s_plunge sqrt(x) / |U^r|.
         fn rhs(self: Self, y: f64, tc: T) T {
-            const yt: T = .promote(y);
-            const kk = self.kFactor(yt);
-            const st = self.state(kk, tc);
-            const cs = st.cs;
-            const ar = if (self.opts.radiation_pressure) a_rad else 0.0;
+            const y_t: T = .promote(y);
+            const k = self.kFactor(y_t);
+            const cs = self.state(k, tc).cs;
+            const cs2 = A.powi(cs, 2);
+            const a_r = if (self.opts.radiation_pressure) a_rad else 0.0;
             const b: T = .promote(if (self.opts.gas_pressure) b_gas else 0.0);
-            const t3 = A.powi(tc, 3);
-            const t4 = A.mult(t3, tc);
-            // F(c, K, T) = K c^2 - (a T^4 / 3) c - K b T = 0
-            const f_c = A.sub(A.mult(.promote(2), A.mult(kk, cs)), A.mult(.promote(ar / 3.0), t4));
-            const f_k = A.sub(A.powi(cs, 2), A.mult(b, tc));
-            const f_t = A.add(A.mult(.promote(4 * ar / 3.0), A.mult(t3, cs)), A.mult(kk, b)).neg();
-            const c_k = A.div(f_k, f_c).neg();
-            const c_t = A.div(f_t, f_c).neg();
-            const c2 = A.powi(cs, 2);
-            // e = 3/2 K b T / c + a T^4, rho = K / c
-            const de_dk = A.mult(A.mult(.promote(1.5), b), A.sub(A.div(tc, cs), A.div(A.mult(A.mult(kk, tc), c_k), c2)));
+            const tc3 = A.powi(tc, 3);
+            const tc4 = A.mult(tc3, tc);
+
+            // Partial derivatives of F(c_s, K, T_c), and the implicit ones of c_s.
+            const f_c = A.sub(A.mult(.promote(2), A.mult(k, cs)), A.mult(.promote(a_r / 3.0), tc4));
+            const f_k = A.sub(cs2, A.mult(b, tc));
+            const f_t = A.add(A.mult(.promote(4 * a_r / 3.0), A.mult(tc3, cs)), A.mult(k, b)).neg();
+            const dcs_dk = A.div(f_k, f_c).neg();
+            const dcs_dt = A.div(f_t, f_c).neg();
+
+            // e = (3/2) K b T_c / c_s + a T_c^4 and rho = K / c_s, differentiated.
+            const de_dk = A.mult(A.mult(.promote(1.5), b), A.sub(A.div(tc, cs), A.div(A.mult(A.mult(k, tc), dcs_dk), cs2)));
             const de_dt = A.add(
-                A.mult(A.mult(.promote(1.5), b), A.sub(A.div(kk, cs), A.div(A.mult(A.mult(kk, tc), c_t), c2))),
-                A.mult(.promote(4 * ar), t3),
+                A.mult(A.mult(.promote(1.5), b), A.sub(A.div(k, cs), A.div(A.mult(A.mult(k, tc), dcs_dt), cs2))),
+                A.mult(.promote(4 * a_r), tc3),
             );
-            const drho_dk = A.sub(A.div(.one, cs), A.div(A.mult(kk, c_k), c2));
-            const drho_dt = A.div(A.mult(kk, c_t), c2).neg();
-            // h = (P + e) / rho = c^2 + 3/2 b T + a T^4 c / K
-            const h = A.add(A.add(c2, A.mult(A.mult(.promote(1.5), b), tc)), A.div(A.mult(.promote(ar), A.mult(t4, cs)), kk));
-            const dt_dk = A.div(
-                A.sub(de_dk, A.mult(h, drho_dk)),
-                A.sub(de_dt, A.mult(h, drho_dt)),
+            const drho_dk = A.sub(A.div(.one, cs), A.div(A.mult(k, dcs_dk), cs2));
+            const drho_dt = A.div(A.mult(k, dcs_dt), cs2).neg();
+
+            // h = (P + e) / rho = c_s^2 + (3/2) b T_c + a T_c^4 c_s / K.
+            const enthalpy = A.add(A.add(cs2, A.mult(A.mult(.promote(1.5), b), tc)), A.div(A.mult(.promote(a_r), A.mult(tc4, cs)), k));
+            const dtc_dk = A.div(
+                A.sub(de_dk, A.mult(enthalpy, drho_dk)),
+                A.sub(de_dt, A.mult(enthalpy, drho_dt)),
             ).neg();
-            // d ln K / dx = 3 / (1 + x) - (3/2) s sqrt(x) / (s x^(3/2) + eps0)
             const dlnk_dx = A.sub(
                 A.div(.promote(3), .promote(1 + y * y)),
-                A.div(A.mult(.promote(1.5 * y), self.s_plunge), self.radialVelocity(yt)),
+                A.div(A.mult(.promote(1.5 * y), self.s_plunge), self.radialVelocity(y_t)),
             );
-            return A.mult(A.mult(dt_dk, A.mult(kk, dlnk_dx)), .promote(2 * y));
+            return A.mult(A.mult(dtc_dk, A.mult(k, dlnk_dx)), .promote(2 * y));
         }
 
-        /// c_s,I and T_c,I from the ISCO radiative temperature T_R,I. With
-        /// Sigma_I = q / c_s, q = Mdot / (2 pi r_I alpha^(1/2)), and
-        /// H_I = c_s r_I^2 / sqrt(2 G M r_I),
+        /// c_s,I and T_c,I from the ISCO surface temperature, given as
+        /// T_R,I^4 (`tr4`). At the ISCO, |U^r| = alpha^(1/2) c_s, so
         ///
-        ///     c_s^2 = b T_c + P_rad / rho,   T_c^4 = (3 kappa Sigma_I / 8) T_R,I^4,
+        ///     Sigma_I = q / c_s,    q = Mdot / (2 pi r_I alpha^(1/2)),
+        ///     H_I = c_s r_I^2 / sqrt(2 G M r_I),
+        ///     T_c^4 = (3 kappa Sigma_I / 8) T_R,I^4,  i.e.  T_c = tq c_s^(-1/4),  tq = (3 kappa q T_R,I^4 / 8)^(1/4),
+        ///     c_s^2 = b T_c + P_rad / rho.
         ///
-        /// gives c^(9/4) - B c^(5/4) - A = 0 with A = b (3 kappa q / 8)^(1/4) T_R,I
-        /// and B = sigma kappa T_R,I^4 r_I^2 / (2 c sqrt(2 G M r_I)) (fullkerr's
-        /// `csI`, whose B term is lost to an uninitialised variable). The root is
-        /// unique; Newton's method from c = A^(4/9) + B decreases monotonically
-        /// onto it. kappa is iterated to self-consistency with the free-free
-        /// opacity at the resulting density and temperature. Where free-free
-        /// dominates, the plain iteration maps kappa to ~C / kappa and
-        /// oscillates, so the update is damped (geometric mean of old and new).
+        /// Eliminating T_c gives (M24's closure, fullkerr's `csI`)
+        ///
+        ///     c_s^(9/4) - B c_s^(5/4) - A = 0,
+        ///     A = b tq,    B = sigma kappa T_R,I^4 r_I^2 / (2 c sqrt(2 G M r_I)).
+        ///
+        /// The root is unique; Newton's method from c_s = A^(4/9) + B decreases
+        /// monotonically onto it. kappa = kappa_es + kappa_ff(rho, T_c) depends
+        /// on the result, so it is iterated to self-consistency. Where kappa_ff
+        /// dominates, the plain update maps kappa to ~C / kappa and would
+        /// oscillate, so each update takes the geometric mean of old and new.
         fn iscoState(self: Self, tr4: T) struct { tc: T, eps0: T } {
             const sqrt_alpha = @sqrt(self.opts.alpha);
             const r_i_cgs = A.mult(self.r_isco, self.r_g);
@@ -335,10 +356,12 @@ pub fn Disc(comptime T: type) type {
             for (0..200) |_| {
                 const tq = A.sqrt(A.sqrt(A.mult(A.mult(.promote(3.0 / 8.0), kappa), A.mult(q, tr4))));
                 const coef_a = A.mult(.promote(if (self.opts.gas_pressure) b_gas else 0.0), tq);
+                // B; zero without radiation pressure.
                 const coef_b: T = if (self.opts.radiation_pressure) A.div(
                     A.mult(A.mult(.promote(sigma_sb / (2 * c_light)), A.mult(kappa, tr4)), A.powi(r_i_cgs, 2)),
                     self.sqrt_2gmri,
                 ) else .zero;
+                // Newton on g(c) = c^(9/4) - B c^(5/4) - A.
                 cs = A.add(A.exp(A.mult(.promote(4.0 / 9.0), A.log(A.add(coef_a, .promote(1e-300))))), coef_b);
                 for (0..60) |_| {
                     const c14 = A.sqrt(A.sqrt(cs));
@@ -385,7 +408,7 @@ pub fn Disc(comptime T: type) type {
             return out;
         }
 
-        /// Radiative temperature^4 at x from the central temperature.
+        /// T_R^4 = 8 T_c^4 / (3 kappa Sigma) at y, from the central temperature.
         fn radiative4(self: Self, y: T, tc: T) T {
             const sigma = self.surfaceDensity(y);
             const st = self.state(self.kFactor(y), tc);
