@@ -2,8 +2,10 @@
 
     python validation/fullkerr_compare.py --fullkerr ~/path/to/fullkerr [--out DIR]
 
-Needs gfortran and a checkout of https://github.com/andymummeryastro/fullkerr
-(fullkerr.f90 and amodules.f90). The script builds fullkerr in --build
+Needs gfortran and a git checkout of
+https://github.com/andymummeryastro/fullkerr. The script takes fullkerr.f90 as
+published (commit --released, default 02291e4) from the checkout's history, so
+the state of the working tree does not matter, and builds it in --build
 (default: validation/fullkerr/build) in six variants:
 
 - "released": fullkerr.f90 as published.
@@ -17,7 +19,11 @@ Needs gfortran and a checkout of https://github.com/andymummeryastro/fullkerr
   ISCO. Excluded samples go through fullkerr's own g = 0 path (as for rays
   at the horizon), whose NaNs it discards.
 
-and runs `zig build fullkerr-reference` for kerrzbb with the same parameters
+If the checkout's working-tree fullkerr.f90 differs from the published one
+(for example, with the fixes committed), it is built as well and reported as
+"checkout", which checks a local fix against the patched variant.
+
+It runs `zig build fullkerr-reference` for kerrzbb with the same parameters
 and r_out = 1000. Both sides are evaluated on fullkerr's internal grid (300
 log bins, 0.05-75 keV) as N(E_mid) dE, so neither interpolation nor quadrature
 differs. kerrzbb's accretion rate is fullkerr's mdot * 0.1402 * M in 1e18 g/s
@@ -88,9 +94,18 @@ def make_source(src, fixed, component):
     return head + gr + newt
 
 
-def build(fullkerr_dir, build_dir):
+def released_source(fullkerr_dir, commit):
+    proc = subprocess.run(["git", "-C", str(fullkerr_dir), "show", f"{commit}:fullkerr.f90"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"could not read fullkerr.f90 at {commit} from {fullkerr_dir} "
+                           f"(needs a git checkout of fullkerr):\n{proc.stderr}")
+    return proc.stdout
+
+
+def build(fullkerr_dir, build_dir, commit):
     build_dir.mkdir(parents=True, exist_ok=True)
-    src = (fullkerr_dir / "fullkerr.f90").read_text()
+    src = released_source(fullkerr_dir, commit)
     subprocess.run(["gfortran", "-O2", "-w", "-c", str(fullkerr_dir / "amodules.f90")],
                    cwd=build_dir, check=True)
     exes = {}
@@ -103,6 +118,16 @@ def build(fullkerr_dir, build_dir):
             subprocess.run(["gfortran", "-O2", "-w", "-o", str(exe), "amodules.o", str(f90),
                             str(HERE / "fullkerr" / "driver.f90")], cwd=build_dir, check=True)
             exes[name] = exe
+    local = (fullkerr_dir / "fullkerr.f90").read_text()
+    if local != src:
+        # As in make_source, without the program block and with no patches.
+        start = local.rindex("\n", 0, local.index("subroutine return_temp")) + 1
+        f90 = build_dir / "fullkerr_checkout.f90"
+        f90.write_text(local[start:])
+        exe = build_dir / "driver_checkout"
+        subprocess.run(["gfortran", "-O2", "-w", "-o", str(exe), "amodules.o", str(f90),
+                        str(HERE / "fullkerr" / "driver.f90")], cwd=build_dir, check=True)
+        exes["checkout"] = exe
     return exes
 
 
@@ -135,12 +160,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--fullkerr", type=Path, required=True, help="fullkerr checkout")
     ap.add_argument("--build", type=Path, default=HERE / "fullkerr" / "build")
+    ap.add_argument("--released", default="02291e4", help="commit of the published fullkerr")
     ap.add_argument("--out", type=Path, default=None, help="directory for plots")
     ap.add_argument("--zig", default="zig", help="zig command (e.g. 'python -m ziglang')")
     args = ap.parse_args()
     zig = args.zig.split()
 
-    exes = build(args.fullkerr.expanduser(), args.build)
+    exes = build(args.fullkerr.expanduser(), args.build, args.released)
     results = {}
     for name, case in CASES.items():
         edges, total, inside, outside = run_kerrzbb(zig, case)
@@ -164,6 +190,10 @@ def main():
                     row.append(at(edges, ours, e) / ref if ref > 0 else np.nan)
             print(f"  {e:8.1f} {row[0]:13.3f} " + " ".join(
                 f"{r:8.4f} {'(' + format(q, '.4f') + ')':>11}" for r, q in zip(row[1::2], row[2::2])))
+        if "checkout" in fk:
+            good = fk["fixed_total"] > 1e-6 * np.max(fk["fixed_total"])
+            dev = np.max(np.abs(fk["checkout"][good] / fk["fixed_total"][good] - 1))
+            print(f"  checkout fullkerr.f90 / fixed variant: max |ratio - 1| = {dev:.1e}")
 
     if args.out:
         plot(results, args.out)
