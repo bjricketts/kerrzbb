@@ -102,7 +102,7 @@ Output: weighted samples such that `∫dΩ̃_obs h(r, g, cosθ) ≈ Σ_k w_k h(r
 - Planck term in an overflow-safe form: `1/expm1(x)`, with a cutoff for x > 700 that is also well defined for dual numbers.
 - `norm` multiplies the result.
 
-### 3.7 `kerrbb.zig`: top level
+### 3.7 `kerrzbb.zig`: top level
 - A `Params(T)` struct and an `eval(T, params, energy_edges, out)` function.
 - A cache keyed on (a, i) for stage B and on (a, lflag) for the returning kernel.
 - Threading through the kerrz `ThreadPool`, over radii and over absorbing radii.
@@ -236,7 +236,7 @@ Candidates are listed in Q3: a C ABI for an XSPEC local model, a Python ctypes w
     2. **kerrzbb against the accurately integrated table at grid nodes:** η = 0 agrees to ≤ 0.08% everywhere, including the −0.035% constant offset. η = 1 shows the tail differences described above. Our binning is therefore consistent with the differential comparison.
     3. **Off-node spins** (0.9, 0.99, 0.998 in that run): XSPEC interpolates the spectra linearly between spin nodes. Doing the same linear interpolation between our own node spectra reproduces the XSPEC deviation: +7.5% against +7.9% for a = 0.9, i = 85°, η = 0; +2.0% against +2.5% at 30°; +1.3% against +1.7% for a = 0.998, i = 85°. The remainder is item 1.
   - The script's defaults now use the spin node values.
-- M4 is done: `src/kerrbb.zig`, the top-level interface that the C ABI and bindings will wrap.
+- M4 is done: `src/kerrzbb.zig`, the top-level interface that the C ABI and bindings will wrap.
   - `evaluate(allocator, Params, FreeSet, edges, flux, ?jacobian, Options)` works in plain f64 parameters in XSPEC units (i in degrees, Ṁ in 1e18 g/s, D in kpc).
     - `FreeSet` is an `EnumSet(Parameter)` over {eta, a, incl, mass, mdot, distance, fcol, norm, r_in}.
     - The Jacobian is row-major, with shape [bin][free parameter in enum order]. The inclination derivative is per degree.
@@ -302,7 +302,7 @@ Candidates are listed in Q3: a C ABI for an XSPEC local model, a Python ctypes w
     - with 8 free parameters: 1.64 s.
 - M6 is done: caching, threading and performance.
   - **Caching.** `spectrum.Cache` holds the image samples, keyed on (a, i, r_in, image options), and the returning-radiation kernel, keyed on (a, r_in, lflag, kernel options). Each is stored in both a plain-f64 and a three-slot-dual variant, and keys ignore the thread count.
-    - `kerrbb.Model` wraps the cache.
+    - `kerrzbb.Model` wraps the cache.
     - The C API has `kzbb_model_create`, `kzbb_model_evaluate` and `kzbb_model_destroy`.
     - The Python `KerrzBB` object now holds a model.
     - Julia has `KerrzBBCache`, and `KerrzBBModel` carries one.
@@ -389,7 +389,7 @@ Goal: emission from inside the ISCO, following fullkerr (Mummery et al. 2024, MN
   - Against fullkerr's `return_temp` with the `rI` fix (sandbox, not in the repo): T_R agrees to ≤ 5e-4 for (a, M, ṁ, δ_J) = (0, 8.5, 0.1, 0.05) and (0.5, 10, 1, 0.04); 0.3–0.8 % for ṁ = 0.01 and for M = 10⁶, where κ_ff matters at the ISCO (with κ_es-only at the ISCO, as fullkerr, 0.2 %).
   - Mummery et al. (2025) eq. 3 writes the gas-pressure flux with [1 + ε⁻¹(r_I/r − 1)^(3/2)]^(−5/4); eq. A34 of Mummery et al. (2024), and the ODE here, give exponent −1 for the flux (−1/4 for T_R).
 
-- **Top level** (`kerrbb.zig`). `Params.plunging` (bool) with `delta_j`, `fcol_isco`, `xi`; the `Parameter` enum gains delta_j, fcol_isco, xi after r_in (Jacobian columns and C free-mask bits 0–8 unchanged). `kerrbb_parameters` and `plunging_parameters` are the free sets of each mode; a free parameter outside the mode's set (eta, r_in with plunging; delta_j, fcol_isco, xi without) is `FreeParameterNotUsed` (C status invalid_argument until step 9). Dispatch now covers up to 12 duals: ReleaseSafe library 9.3 → 11.1 MB, cold build 43 → 55 s.
+- **Top level** (`kerrzbb.zig`). `Params.plunging` (bool) with `delta_j`, `fcol_isco`, `xi`; the `Parameter` enum gains delta_j, fcol_isco, xi after r_in (Jacobian columns and C free-mask bits 0–8 unchanged). `kerrbb_parameters` and `plunging_parameters` are the free sets of each mode; a free parameter outside the mode's set (eta, r_in with plunging; delta_j, fcol_isco, xi without) is `FreeParameterNotUsed` (C status invalid_argument until step 9). Dispatch now covers up to 12 duals: ReleaseSafe library 9.3 → 11.1 MB, cold build 43 → 55 s.
   - Cost (ReleaseFast, 200 bins, a, i, Ṁ free, one thread, this VM): kerrbb mode 55 / 90 / 68 ms (new (a, i) value only / with derivatives / cached geometry), plunging mode 82 / 137 / 97 ms.
   - Tests: plunging evaluate equals the spectrum module (1e-14); the 10-parameter plunging Jacobian matches finite differences and its columns do not depend on which others are free; the cache reuses geometry across delta_J and not across the plunging switch; invalid combinations.
 

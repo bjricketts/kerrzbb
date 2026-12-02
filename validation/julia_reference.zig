@@ -3,7 +3,7 @@
 //!
 //!     zig build julia-reference [-- output.jl]
 //!
-//! Evaluates `kerrbb.evaluate` directly (not through the C ABI) and writes a
+//! Evaluates `kerrzbb.evaluate` directly (not through the C ABI) and writes a
 //! Julia source file with the options, bin edges, parameters, flux and
 //! Jacobian of each case: ZIG_REFERENCE for `KerrzBBModel` (columns K, eta, a,
 //! incl, mass, mdot, distance, fcol) and ZIG_PLUNGING_REFERENCE for
@@ -14,11 +14,11 @@
 
 const std = @import("std");
 const kbb = @import("kerrzbb");
-const kerrbb = kbb.kerrbb;
+const kerrzbb = kbb.kerrzbb;
 
 const Case = struct {
     name: []const u8,
-    params: kerrbb.Params,
+    params: kerrzbb.Params,
     n_bins: usize,
 };
 
@@ -35,15 +35,15 @@ const plunging_cases = [_]Case{
 };
 
 /// Coarser than the defaults to keep the Julia test quick; shared by both sides.
-const options: kerrbb.Options = .{
+const options: kerrzbb.Options = .{
     .image = .{ .n_theta = 48, .n_rho = 32, .n_outer = 16, .n_plunge = 24 },
     .returning = .{ .n_radii = 24, .n_psi = 24, .n_chi = 12, .n_inner = 12, .n_psi_inner = 16 },
 };
 
 /// Zig `Parameter` order -> KerrzBBModel order (K first).
-const julia_order = [_]kerrbb.Parameter{ .norm, .eta, .a, .incl, .mass, .mdot, .distance, .fcol };
+const julia_order = [_]kerrzbb.Parameter{ .norm, .eta, .a, .incl, .mass, .mdot, .distance, .fcol };
 /// ... and KerrzBBPlungingModel order.
-const julia_plunging_order = [_]kerrbb.Parameter{ .norm, .a, .incl, .mass, .mdot, .distance, .fcol, .delta_j, .fcol_isco, .xi };
+const julia_plunging_order = [_]kerrzbb.Parameter{ .norm, .a, .incl, .mass, .mdot, .distance, .fcol, .delta_j, .fcol_isco, .xi };
 
 fn b(x: bool) []const u8 {
     return if (x) "true" else "false";
@@ -53,10 +53,10 @@ fn writeCases(
     allocator: std.mem.Allocator,
     w: *std.Io.Writer,
     name: []const u8,
-    comptime order: []const kerrbb.Parameter,
+    comptime order: []const kerrzbb.Parameter,
     case_list: []const Case,
 ) !void {
-    const free = kerrbb.FreeSet.initMany(order);
+    const free = kerrzbb.FreeSet.initMany(order);
     const n_free = free.count();
     try w.print("const {s} = (\n    version = \"{s}\",\n", .{ name, std.mem.span(kbb.c_api.kzbb_version()) });
     const o = options;
@@ -80,7 +80,7 @@ fn writeCases(
         defer allocator.free(flux);
         const jac = try allocator.alloc(f64, c.n_bins * n_free);
         defer allocator.free(jac);
-        try kerrbb.evaluate(allocator, c.params, free, edges, flux, jac, options);
+        try kerrzbb.evaluate(allocator, c.params, free, edges, flux, jac, options);
 
         const p = c.params;
         try w.print("        (\n            name = \"{s}\",\n            values = [", .{c.name});

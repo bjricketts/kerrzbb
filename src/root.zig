@@ -7,7 +7,7 @@
 //! How a call flows
 //! ----------------
 //!
-//!   kerrbb.evaluate / kerrbb.Model.evaluate        user units, Jacobian
+//!   kerrzbb.evaluate / kerrzbb.Model.evaluate      user units, Jacobian
 //!     -> spectrum.Spectrum.initCached              the pipeline:
 //!          image.traceImage                        1. ray trace the disc image
 //!          returning.buildKernel, .solve           2. (rflag) returning radiation
@@ -15,7 +15,7 @@
 //!          spectrum/emission.zig                   4. what each image sample emits
 //!     -> Spectrum.binned (spectrum/energy.zig)     5. sum blackbodies per energy bin
 //!
-//! c_api.zig wraps kerrbb for C, and through it Python, Julia and XSPEC.
+//! c_api.zig wraps kerrzbb.zig for C, and through it Python, Julia and XSPEC.
 //!
 //! Modules, from the bottom up
 //! ---------------------------
@@ -30,7 +30,7 @@
 //! - returning: the returning-radiation operator and the self-consistent
 //!   flux it implies.
 //! - spectrum: the spectrum from the image samples, and the cache.
-//! - kerrbb: parameters in user units and the Jacobian.
+//! - kerrzbb: parameters in user units and the Jacobian.
 //! - c_api: the C interface.
 //!
 //! Conventions
@@ -67,7 +67,7 @@ pub const image = @import("image.zig");
 pub const spectrum = @import("spectrum.zig");
 pub const returning = @import("returning.zig");
 pub const plunge = @import("plunge.zig");
-pub const kerrbb = @import("kerrbb.zig");
+pub const kerrzbb = @import("kerrzbb.zig");
 pub const c_api = @import("c_api.zig");
 
 test {

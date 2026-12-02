@@ -32,7 +32,7 @@ Release build, one thread, 200 or 3000 bins (`python validation/benchmark.py`):
 | new spin, with rflag | 80 ms | 125 ms |
 | cached (only M, mdot, D, fcol, eta or norm changed) | 17 ms | 25 ms |
 
-The ray tracing is cached per model instance (`kerrbb.Model`,
+The ray tracing is cached per model instance (`kerrzbb.Model`,
 `kzbb_model_create`, the Python `KerrzBB` object, `KerrzBBCache` in Julia), so
 fits that vary only the mass, accretion rate, distance, fcol, eta or norm skip
 it. Many narrow bins are handled on an interpolated ln E grid, so the cost does
@@ -80,7 +80,7 @@ the inclination derivative is per degree.
 
 ## Interfaces
 
-- **Zig**: `kerrzbb.kerrbb.evaluate` (`src/kerrbb.zig`), or `kerrzbb.spectrum`
+- **Zig**: `kerrzbb.kerrzbb.evaluate` (`src/kerrzbb.zig`), or `kerrzbb.spectrum`
   for generic dual-number use.
 - **C**: `include/kerrzbb.h`; see `examples/example.c`.
 - **Python**: `python/kerrzbb` (ctypes + numpy). Set `KERRZBB_LIBRARY` or build

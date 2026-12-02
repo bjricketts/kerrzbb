@@ -1,12 +1,12 @@
 //! C ABI for kerrzbb. See include/kerrzbb.h for the documented interface.
 
 const std = @import("std");
-const kerrbb = @import("kerrbb.zig");
+const kerrzbb = @import("kerrzbb.zig");
 const image = @import("image.zig");
 const spectrum = @import("spectrum.zig");
 const kerrz = @import("kerrz");
 
-const Parameter = kerrbb.Parameter;
+const Parameter = kerrzbb.Parameter;
 const n_parameters = @typeInfo(Parameter).@"enum".fields.len;
 
 pub const Params = extern struct {
@@ -67,7 +67,7 @@ pub const Status = enum(c_int) {
     free_parameter_not_used = 11,
 };
 
-fn statusFromError(err: kerrbb.Error) Status {
+fn statusFromError(err: kerrzbb.Error) Status {
     return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.SpinOutOfRange => .spin_out_of_range,
@@ -84,7 +84,7 @@ fn statusFromError(err: kerrbb.Error) Status {
     };
 }
 
-fn toOptions(o: Options) kerrbb.Options {
+fn toOptions(o: Options) kerrzbb.Options {
     return .{
         .image = .{
             .n_theta = o.n_theta,
@@ -125,7 +125,7 @@ fn validOptions(o: Options) bool {
 }
 
 export fn kzbb_default_options() Options {
-    const d: kerrbb.Options = .{};
+    const d: kerrzbb.Options = .{};
     return .{
         .n_theta = d.image.n_theta,
         .n_rho = d.image.n_rho,
@@ -155,8 +155,8 @@ export fn kzbb_free_count(free_mask: u32) c_int {
 }
 
 const Prepared = struct {
-    params: kerrbb.Params,
-    free: kerrbb.FreeSet,
+    params: kerrzbb.Params,
+    free: kerrzbb.FreeSet,
     edges: []const f64,
     flux: []f64,
     jacobian: ?[]f64,
@@ -175,7 +175,7 @@ fn prepare(
     const f = flux orelse return null;
     if (n_bins == 0) return null;
     if (free_mask >> n_parameters != 0) return null;
-    var free: kerrbb.FreeSet = .initEmpty();
+    var free: kerrzbb.FreeSet = .initEmpty();
     for (std.enums.values(Parameter)) |par| {
         if (free_mask & (@as(u32, 1) << @intCast(@intFromEnum(par))) != 0) free.insert(par);
     }
@@ -218,18 +218,18 @@ export fn kzbb_evaluate(
     const q = prepare(params, free_mask, edges, n_bins, flux, jacobian) orelse
         return @intFromEnum(Status.invalid_argument);
     if (options) |o| if (!validOptions(o.*)) return @intFromEnum(Status.invalid_argument);
-    const opts = if (options) |o| toOptions(o.*) else kerrbb.Options{};
-    kerrbb.evaluate(std.heap.c_allocator, q.params, q.free, q.edges, q.flux, q.jacobian, opts) catch |err|
+    const opts = if (options) |o| toOptions(o.*) else kerrzbb.Options{};
+    kerrzbb.evaluate(std.heap.c_allocator, q.params, q.free, q.edges, q.flux, q.jacobian, opts) catch |err|
         return @intFromEnum(statusFromError(err));
     return @intFromEnum(Status.success);
 }
 
 /// Opaque model handle with a cache of the ray tracing.
-pub const Model = kerrbb.Model;
+pub const Model = kerrzbb.Model;
 
 export fn kzbb_model_create(options: ?*const Options) ?*Model {
     if (options) |o| if (!validOptions(o.*)) return null;
-    const opts = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+    const opts = if (options) |o| toOptions(o.*) else kerrzbb.Options{};
     const m = std.heap.c_allocator.create(Model) catch return null;
     m.* = .init(std.heap.c_allocator, opts);
     return m;
@@ -263,7 +263,7 @@ pub const ImageSample = spectrum.ImageSample;
 /// Number of samples kzbb_image_samples writes for these parameters and
 /// options (the plunging panel adds n_theta * n_plunge).
 export fn kzbb_image_sample_count(params: ?*const Params, options: ?*const Options) usize {
-    var o = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+    var o = if (options) |o| toOptions(o.*) else kerrzbb.Options{};
     o.image.plunging = if (params) |p| p.plunging != 0 else false;
     return image.sampleCount(o.image);
 }
@@ -277,7 +277,7 @@ export fn kzbb_image_samples(
     const p = params orelse return @intFromEnum(Status.invalid_argument);
     const dst = out orelse return @intFromEnum(Status.invalid_argument);
     if (options) |o| if (!validOptions(o.*)) return @intFromEnum(Status.invalid_argument);
-    var opts = if (options) |o| toOptions(o.*) else kerrbb.Options{};
+    var opts = if (options) |o| toOptions(o.*) else kerrzbb.Options{};
     opts.image.plunging = p.plunging != 0;
     if (capacity < image.sampleCount(opts.image)) return @intFromEnum(Status.invalid_argument);
     if (!(p.incl > 0 and p.incl <= 89)) return @intFromEnum(Status.inclination_out_of_range);
@@ -367,7 +367,7 @@ test "C API evaluates and reports errors" {
 
     var ref: [2]f64 = undefined;
     var ref_jac: [4]f64 = undefined;
-    try kerrbb.evaluate(testing.allocator, .{ .a = 0.9, .incl = 45, .mass = 10, .mdot = 1, .distance = 10 }, kerrbb.FreeSet.initMany(&.{ .a, .fcol }), &edges, &ref, &ref_jac, toOptions(opts));
+    try kerrzbb.evaluate(testing.allocator, .{ .a = 0.9, .incl = 45, .mass = 10, .mdot = 1, .distance = 10 }, kerrzbb.FreeSet.initMany(&.{ .a, .fcol }), &edges, &ref, &ref_jac, toOptions(opts));
     try testing.expectEqualSlices(f64, &ref, &flux);
     try testing.expectEqualSlices(f64, &ref_jac, &jac);
 
@@ -426,7 +426,7 @@ test "C API plunging mode" {
 
     var ref: [2]f64 = undefined;
     var ref_jac: [6]f64 = undefined;
-    try kerrbb.evaluate(testing.allocator, .{
+    try kerrzbb.evaluate(testing.allocator, .{
         .a = 0.3,
         .incl = 55,
         .mass = 8.5,
@@ -436,7 +436,7 @@ test "C API plunging mode" {
         .delta_j = 0.04,
         .fcol_isco = 1.9,
         .xi = 1.5,
-    }, kerrbb.FreeSet.initMany(&.{ .a, .delta_j, .xi }), &edges, &ref, &ref_jac, toOptions(opts));
+    }, kerrzbb.FreeSet.initMany(&.{ .a, .delta_j, .xi }), &edges, &ref, &ref_jac, toOptions(opts));
     try testing.expectEqualSlices(f64, &ref, &flux);
     try testing.expectEqualSlices(f64, &ref_jac, &jac);
 

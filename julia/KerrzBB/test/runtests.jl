@@ -45,7 +45,7 @@ end
 # Julia derivatives against the Zig Jacobian.
 #
 # `zig build julia-reference` (validation/julia_reference.zig) evaluates
-# `kerrbb.evaluate` in Zig, bypassing the C ABI, and writes the flux and the
+# `kerrzbb.evaluate` in Zig, bypassing the C ABI, and writes the flux and the
 # full Jacobian for a few cases to test/zig_reference.jl. Here the same
 # spectra are differentiated with ForwardDiff through the SpectralFitting
 # model (K handled by SpectralFitting, the other parameters through the
