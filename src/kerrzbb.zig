@@ -182,7 +182,7 @@ fn evaluateN(
     const T = kerrz.DualNumber(f64, N);
 
     // Seed one derivative slot per free parameter, in enum order.
-    var values: std.EnumArray(Parameter, T) = undefined;
+    var values: std.EnumArray(Parameter, T) = .initFill(.zero);
     var slot: usize = 0;
     for (std.enums.values(Parameter)) |p| {
         var v: T = .promote(if (p == .r_in and params.r_in == null) 0 else params.get(p));
@@ -241,11 +241,11 @@ fn baseParams() Params {
 test "value-only evaluation matches the spectrum module" {
     var p = baseParams();
     p.r_in = null;
-    var flux: [4]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
     try evaluate(testing.allocator, p, .initEmpty(), &test_edges, &flux, null, test_opts);
 
     const D0 = kerrz.DualNumber(f64, 0);
-    var ref: [4]D0 = undefined;
+    var ref: [4]D0 = @splat(.zero);
     try spectrum.photonFlux(D0, testing.allocator, .{
         .eta = .promote(p.eta),
         .a = .promote(p.a),
@@ -262,8 +262,8 @@ test "value-only evaluation matches the spectrum module" {
 test "full Jacobian matches finite differences" {
     const p = baseParams();
     const free = kerrbb_parameters;
-    var flux: [4]f64 = undefined;
-    var jac: [4 * 9]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var jac: [4 * 9]f64 = @splat(0);
     try evaluate(testing.allocator, p, free, &test_edges, &flux, &jac, test_opts);
 
     try expectJacobianMatchesFiniteDifferences(p, free, test_opts, &flux, &jac, 2e-5, 1e-3);
@@ -296,8 +296,8 @@ fn expectJacobianMatchesFiniteDifferences(
         var pm = p;
         setParam(&pp, par, p.get(par) + h);
         setParam(&pm, par, p.get(par) - h);
-        var fp: [8]f64 = undefined;
-        var fm: [8]f64 = undefined;
+        var fp: [8]f64 = @splat(0);
+        var fm: [8]f64 = @splat(0);
         try evaluate(testing.allocator, pp, .initEmpty(), &test_edges, fp[0..n_bins], null, opts);
         try evaluate(testing.allocator, pm, .initEmpty(), &test_edges, fm[0..n_bins], null, opts);
         for (0..n_bins) |b| {
@@ -334,14 +334,14 @@ test "Jacobian with returning radiation matches finite differences" {
     p.limb_darkening = true;
     const opts: Options = .{ .image = test_opts.image, .returning = .{ .n_radii = 24, .n_psi = 24, .n_chi = 12 } };
     const free = FreeSet.initMany(&.{ .eta, .a, .incl, .mdot, .r_in });
-    var flux: [4]f64 = undefined;
-    var jac: [4 * 5]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var jac: [4 * 5]f64 = @splat(0);
     try evaluate(testing.allocator, p, free, &test_edges, &flux, &jac, opts);
 
     // With the returning radiation switched off the flux must be lower.
     var p0 = p;
     p0.returning_radiation = false;
-    var flux0: [4]f64 = undefined;
+    var flux0: [4]f64 = @splat(0);
     try evaluate(testing.allocator, p0, .initEmpty(), &test_edges, &flux0, null, opts);
     for (flux, flux0) |f, f0| try testing.expect(f > f0);
 
@@ -354,16 +354,16 @@ test "spin derivative with returning radiation and r_in at the ISCO" {
     p.a = 0.95;
     p.returning_radiation = true;
     const opts: Options = .{ .image = test_opts.image, .returning = .{ .n_radii = 24, .n_psi = 24, .n_chi = 12 } };
-    var flux: [4]f64 = undefined;
-    var jac: [4]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var jac: [4]f64 = @splat(0);
     try evaluate(testing.allocator, p, FreeSet.initOne(.a), &test_edges, &flux, &jac, opts);
     const h = 3e-4;
     var pp = p;
     var pm = p;
     pp.a += h;
     pm.a -= h;
-    var fp: [4]f64 = undefined;
-    var fm: [4]f64 = undefined;
+    var fp: [4]f64 = @splat(0);
+    var fm: [4]f64 = @splat(0);
     try evaluate(testing.allocator, pp, .initEmpty(), &test_edges, &fp, null, opts);
     try evaluate(testing.allocator, pm, .initEmpty(), &test_edges, &fm, null, opts);
     for (0..4) |b| {
@@ -381,11 +381,11 @@ test "spin derivative with returning radiation and r_in at the ISCO" {
 
 test "Jacobian columns do not depend on which other parameters are free" {
     const p = baseParams();
-    var flux: [4]f64 = undefined;
-    var full: [4 * 9]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var full: [4 * 9]f64 = @splat(0);
     try evaluate(testing.allocator, p, kerrbb_parameters, &test_edges, &flux, &full, test_opts);
     const subset = FreeSet.initMany(&.{ .a, .fcol, .r_in });
-    var part: [4 * 3]f64 = undefined;
+    var part: [4 * 3]f64 = @splat(0);
     try evaluate(testing.allocator, p, subset, &test_edges, &flux, &part, test_opts);
     const cols = [_]usize{ @intFromEnum(Parameter.a), @intFromEnum(Parameter.fcol), @intFromEnum(Parameter.r_in) };
     for (0..4) |b| for (cols, 0..) |c, k| {
@@ -400,10 +400,10 @@ test "cached model reuses the ray tracing and gives identical results" {
     var model = Model.init(testing.allocator, opts);
     defer model.deinit();
     const free = FreeSet.initMany(&.{ .a, .mdot });
-    var flux: [4]f64 = undefined;
-    var jac: [8]f64 = undefined;
-    var ref: [4]f64 = undefined;
-    var ref_jac: [8]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var jac: [8]f64 = @splat(0);
+    var ref: [4]f64 = @splat(0);
+    var ref_jac: [8]f64 = @splat(0);
     for ([_]f64{ 1.5, 2.0, 2.5 }) |mdot| {
         p.mdot = mdot;
         try model.evaluate(p, free, &test_edges, &flux, &jac);
@@ -426,8 +426,8 @@ test "cached model reuses the ray tracing and gives identical results" {
 test "input validation" {
     var p = baseParams();
     p.r_in = null;
-    var flux: [4]f64 = undefined;
-    var jac: [4]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var jac: [4]f64 = @splat(0);
     try testing.expectError(Error.FreeInnerRadiusWithoutValue, evaluate(testing.allocator, p, FreeSet.initOne(.r_in), &test_edges, &flux, &jac, test_opts));
     try testing.expectError(Error.JacobianSizeMismatch, evaluate(testing.allocator, p, FreeSet.initMany(&.{ .a, .incl }), &test_edges, &flux, &jac, test_opts));
     p.a = 0.0;
@@ -456,10 +456,10 @@ fn plungingParams() Params {
 
 test "plunging mode matches the spectrum module" {
     const p = plungingParams();
-    var flux: [4]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
     try evaluate(testing.allocator, p, .initEmpty(), &test_edges, &flux, null, test_opts);
     const D0 = kerrz.DualNumber(f64, 0);
-    var ref: [4]D0 = undefined;
+    var ref: [4]D0 = @splat(.zero);
     try spectrum.photonFlux(D0, testing.allocator, .{
         .eta = .zero,
         .a = .promote(p.a),
@@ -479,15 +479,15 @@ test "plunging Jacobian matches finite differences" {
     const p = plungingParams();
     const free = plunging_parameters;
     const n_free = free.count();
-    var flux: [4]f64 = undefined;
-    var jac: [4 * 10]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var jac: [4 * 10]f64 = @splat(0);
     try evaluate(testing.allocator, p, free, &test_edges, &flux, &jac, test_opts);
 
     try expectJacobianMatchesFiniteDifferences(p, free, test_opts, &flux, &jac, 2e-5, 1e-3);
 
     // Columns do not depend on which other parameters are free.
     const subset = FreeSet.initMany(&.{ .a, .delta_j, .xi });
-    var part: [4 * 3]f64 = undefined;
+    var part: [4 * 3]f64 = @splat(0);
     try evaluate(testing.allocator, p, subset, &test_edges, &flux, &part, test_opts);
     const cols = [_]usize{ 0, 7, 9 }; // positions of a, delta_j, xi in plunging_parameters
     for (0..4) |b| for (cols, 0..) |c, kk| {
@@ -499,8 +499,8 @@ test "cached model in plunging mode" {
     var model = Model.init(testing.allocator, test_opts);
     defer model.deinit();
     var p = plungingParams();
-    var flux: [4]f64 = undefined;
-    var ref: [4]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var ref: [4]f64 = @splat(0);
     for ([_]f64{ 0.02, 0.04, 0.08 }) |dj| {
         p.delta_j = dj;
         try model.evaluate(p, .initEmpty(), &test_edges, &flux, null);
@@ -515,8 +515,8 @@ test "cached model in plunging mode" {
 }
 
 test "plunging input validation" {
-    var flux: [4]f64 = undefined;
-    var jac: [4]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var jac: [4]f64 = @splat(0);
     var p = plungingParams();
     // Parameters that do nothing in the chosen mode cannot be free.
     try testing.expectError(Error.FreeParameterNotUsed, evaluate(testing.allocator, p, FreeSet.initOne(.eta), &test_edges, &flux, &jac, test_opts));
@@ -528,7 +528,7 @@ test "plunging input validation" {
     try testing.expectError(spectrum.Error.InvalidParameter, evaluate(testing.allocator, p, .initEmpty(), &test_edges, &flux, null, test_opts));
     p = baseParams();
     try testing.expectError(Error.FreeParameterNotUsed, evaluate(testing.allocator, p, FreeSet.initOne(.delta_j), &test_edges, &flux, &jac, test_opts));
-    var jac2: [8]f64 = undefined;
+    var jac2: [8]f64 = @splat(0);
     try testing.expectError(Error.FreeParameterNotUsed, evaluate(testing.allocator, p, FreeSet.initMany(&.{ .r_in, .xi }), &test_edges, &flux, &jac2, test_opts));
 }
 
@@ -537,14 +537,14 @@ test "plunging Jacobian with returning radiation matches finite differences" {
     p.returning_radiation = true;
     const opts: Options = .{ .image = test_opts.image, .returning = .{ .n_radii = 24, .n_psi = 24, .n_chi = 12, .n_inner = 12, .n_psi_inner = 16 } };
     const free = plunging_parameters;
-    var flux: [4]f64 = undefined;
-    var jac: [4 * 10]f64 = undefined;
+    var flux: [4]f64 = @splat(0);
+    var jac: [4 * 10]f64 = @splat(0);
     try evaluate(testing.allocator, p, free, &test_edges, &flux, &jac, opts);
 
     // Returning radiation can only add flux.
     var p0 = p;
     p0.returning_radiation = false;
-    var flux0: [4]f64 = undefined;
+    var flux0: [4]f64 = @splat(0);
     try evaluate(testing.allocator, p0, .initEmpty(), &test_edges, &flux0, null, opts);
     for (flux, flux0) |f, f0| try testing.expect(f > f0);
 

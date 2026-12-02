@@ -119,7 +119,7 @@ pub fn main() !void {
 
     const file = try std.fs.cwd().createFile(path, .{});
     defer file.close();
-    var buf: [1 << 16]u8 = undefined;
+    var buf: [1 << 16]u8 = @splat(0);
     var fw = file.writer(&buf);
     const w = &fw.interface;
 

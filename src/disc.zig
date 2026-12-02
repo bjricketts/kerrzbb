@@ -109,7 +109,7 @@ fn PageThorneRoots(comptime T: type) type {
                 A.mult(.promote(2), A.cos(A.add(psi, .promote(third)))),
                 A.mult(.promote(-2), A.cos(psi)),
             };
-            var coeffs: [3]T = undefined;
+            var coeffs: [3]T = @splat(.zero);
             inline for (0..3) |i| {
                 const xi = roots[i];
                 const xj = roots[(i + 1) % 3];
@@ -229,8 +229,8 @@ const D0 = kerrz.DualNumber(f64, 0);
 const D1 = kerrz.DualNumber(f64, 1);
 
 fn gl(comptime n: usize) struct { x: [n]f64, w: [n]f64 } {
-    var x: [n]f64 = undefined;
-    var w: [n]f64 = undefined;
+    var x: [n]f64 = @splat(0);
+    var w: [n]f64 = @splat(0);
     quadrature.gaussLegendre(&x, &w);
     return .{ .x = x, .w = w };
 }

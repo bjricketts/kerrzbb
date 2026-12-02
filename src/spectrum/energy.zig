@@ -33,7 +33,7 @@ pub fn mergeEmitters(comptime T: type, em: []Emitter(T), tol: f64) usize {
         var acc = em[i];
         var w_sum = em[i].weight.x;
         var wx = w_sum * em[i].x0;
-        var wd: [T.N]f64 = undefined;
+        var wd: [T.N]f64 = @splat(0);
         inline for (0..T.N) |k| wd[k] = w_sum * em[i].dx0[k];
         const limit = em[i].x0 * (1 + tol);
         var j = i + 1;
@@ -100,8 +100,8 @@ pub fn EmitterSet(comptime T: type) type {
                 return self.binnedGrid(edges, out, n_energy, u_lo, n_grid);
             }
 
-            var xg: [32]f64 = undefined;
-            var wg: [32]f64 = undefined;
+            var xg: [32]f64 = @splat(0);
+            var wg: [32]f64 = @splat(0);
             quadrature.gaussLegendre(xg[0..n_energy], wg[0..n_energy]);
             const Ctx = struct {
                 spec: Self,
@@ -160,9 +160,12 @@ pub fn EmitterSet(comptime T: type) type {
                     for (start..end) |k| {
                         const E = @exp(c.u_lo + c.h * @as(f64, @floatFromInt(k)));
                         const d = c.spec.density(E);
-                        var node: Node = .{ .log_n = @log(@max(d.x, std.math.floatMin(f64))), .rel = undefined };
-                        inline for (0..T.N) |j| node.rel[j] = if (d.x > 0) d.dx[j] / d.x else 0;
-                        c.nodes[k] = node;
+                        // d ln n / d theta_j; zero where the density vanishes.
+                        var rel: [T.N]f64 = @splat(0);
+                        if (d.x > 0) inline for (0..T.N) |j| {
+                            rel[j] = d.dx[j] / d.x;
+                        };
+                        c.nodes[k] = .{ .log_n = @log(@max(d.x, std.math.floatMin(f64))), .rel = rel };
                     }
                 }
             };
@@ -173,8 +176,8 @@ pub fn EmitterSet(comptime T: type) type {
                 .h = h,
             }, GridCtx.run) catch unreachable;
 
-            var xg: [32]f64 = undefined;
-            var wg: [32]f64 = undefined;
+            var xg: [32]f64 = @splat(0);
+            var wg: [32]f64 = @splat(0);
             quadrature.gaussLegendre(xg[0..n_energy], wg[0..n_energy]);
             for (out, 0..) |*bin, ib| {
                 const lo = edges[ib];

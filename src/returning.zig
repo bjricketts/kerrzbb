@@ -97,8 +97,8 @@ const D0 = kerrz.DualNumber(f64, 0);
 
 /// Integrate h(r) r dr from r_in to r_hi in log r (composite Gauss-Legendre).
 fn integrate(r_in: f64, r_hi: f64, ctx: anytype) f64 {
-    var x: [16]f64 = undefined;
-    var w: [16]f64 = undefined;
+    var x: [16]f64 = @splat(0);
+    var w: [16]f64 = @splat(0);
     quadrature.gaussLegendre(&x, &w);
     const panels = 200;
     const t0 = @log(r_in);
@@ -243,14 +243,17 @@ test "plunging region: continuity at the ISCO and resolution" {
         var fine = coarse;
         fine.n_inner = 2 * coarse.n_inner;
         fine.n_psi_inner = 2 * coarse.n_psi_inner;
-        var prof: [2]Profile(D0) = undefined;
-        for ([_]Options{ coarse, fine }, 0..) |o, k| {
-            const kern = try buildKernel(D0, testing.allocator, a, r_in, false, o);
-            defer kern.deinit();
-            prof[k] = try solve(D0, testing.allocator, kern, pd.eta, pd);
-        }
-        defer for (prof) |pr| pr.deinit();
-        const p = prof[0];
+        const solveWith = struct {
+            fn f(a_: D0, r_in_: D0, pd_: anytype, o: Options) !Profile(D0) {
+                const kern = try buildKernel(D0, testing.allocator, a_, r_in_, false, o);
+                defer kern.deinit();
+                return solve(D0, testing.allocator, kern, pd_.eta, pd_);
+            }
+        }.f;
+        const p = try solveWith(a, r_in, pd, coarse);
+        defer p.deinit();
+        const p_fine = try solveWith(a, r_in, pd, fine);
+        defer p_fine.deinit();
         // The two node values at r_in agree.
         try testing.expectApproxEqRel(p.f_out[0].x, p.inner_f_out[p.inner_f_out.len - 1].x, 1e-12);
         const below = p.flux(.promote(r_in.x * (1 - 1e-9))).x;
@@ -261,15 +264,15 @@ test "plunging region: continuity at the ISCO and resolution" {
         var max_in: f64 = 0;
         for ([_]f64{ 0.1, 0.5, 0.9 }) |s| {
             const r: D0 = .promote(r_h * 1.05 + s * (r_in.x - r_h * 1.05));
-            const c = prof[0].returningIn(r).x;
-            const f = prof[1].returningIn(r).x;
+            const c = p.returningIn(r).x;
+            const f = p_fine.returningIn(r).x;
             max_in = @max(max_in, @abs(c / f - 1));
             try testing.expect(f > 0);
         }
         var max_out: f64 = 0;
         for ([_]f64{ 1.01, 1.5, 3, 10, 100 }) |fac| {
             const r: D0 = .promote(fac * r_in.x);
-            max_out = @max(max_out, @abs(prof[0].returningIn(r).x / prof[1].returningIn(r).x - 1));
+            max_out = @max(max_out, @abs(p.returningIn(r).x / p_fine.returningIn(r).x - 1));
         }
         try testing.expect(max_in < 3e-3 and max_out < 3e-3);
     }

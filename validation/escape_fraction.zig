@@ -13,8 +13,8 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var x: [24]f64 = undefined;
-    var w: [24]f64 = undefined;
+    var x: [24]f64 = @splat(0);
+    var w: [24]f64 = @splat(0);
     kbb.quadrature.gaussLegendre(&x, &w);
 
     const opts: kbb.image.Options = .{ .n_theta = 96, .n_rho = 64, .n_outer = 32 };

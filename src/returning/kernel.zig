@@ -379,7 +379,7 @@ fn KernelRows(comptime T: type) type {
             if (!(view.g_hat.x > 0)) return;
 
             var coeff = A.mult(A.div(w_ray, .promote(std.math.pi)), A.mult(A.powi(view.g_hat, 4), ray.nz));
-            if (c.limb_darkening) coeff = A.mult(coeff, A.add(.promote(0.5), A.mult(.promote(0.75), view.cos_e)));
+            if (view.cos_e) |cos_e| coeff = A.mult(coeff, A.add(.promote(0.5), A.mult(.promote(0.75), cos_e)));
             // Stress only for absorbers on the disc (circular orbits outside r_in).
             const coeff_s: ?T = if (i < n) switch (absorber) {
                 .circular => |loc| A.mult(coeff, A.mult(loc.b, ray.nphi)),
@@ -400,15 +400,14 @@ fn KernelRows(comptime T: type) type {
 
         /// How the absorber sees the emitter of `ray`: the energy ratio
         /// g_hat = E_local(absorber) / E_local(emitter) and the emission angle
-        /// cos theta_e (only set with limb darkening). The photon's local energy
-        /// at the absorber is 1 by construction (`Absorber.launch`).
-        fn emitterView(c: Self, absorber: Absorber(T), ray: Ray(T), inside: bool) struct { g_hat: T, cos_e: T } {
+        /// cos theta_e (null without limb darkening, which is the only use of
+        /// it). The photon's local energy at the absorber is 1 by construction
+        /// (`Absorber.launch`).
+        fn emitterView(c: Self, absorber: Absorber(T), ray: Ray(T), inside: bool) struct { g_hat: T, cos_e: ?T } {
             const r_e = ray.r_e;
             const lambda = ray.geod.lambda;
             // Reduced Carter constant Q / E^2 (kerrz calls it `eta`).
             const carter = ray.geod.eta;
-            var g_hat: T = undefined;
-            var cos_e: T = undefined;
             if (!inside) {
                 // Emitter on a circular orbit (eqs. C21-C23):
                 //     g_hat = G(r_e) / G(r_a),  G = (E - Omega L) / (1 - Omega lambda),
@@ -421,25 +420,26 @@ fn KernelRows(comptime T: type) type {
                     .circular => |loc| loc.redshiftFactor(lambda),
                     .plunging => ray.E,
                 };
-                g_hat = A.div(src.redshiftFactor(lambda), e_abs);
-                if (c.limb_darkening) {
-                    const d = A.abs(A.sub(.one, A.mult(src.orb.omega, lambda)));
-                    cos_e = A.div(A.mult(A.sqrt(carter), src.orb.energyFactor()), A.mult(r_e, d));
-                }
-            } else {
-                // Plunging emitter (u^r != 0):
-                //     E_local(emitter) = E (u^t - lambda u^phi - (p_r / E) u^r),
-                //     cos theta_e = sqrt(Q) / (r_e E_local),  sqrt(Q) = |E| sqrt(carter),
-                // with the sign of p_r / E from the photon's radial direction
-                // and sign(E) (E < 0 is possible inside the ergosphere).
-                const sign_e: f64 = if (ray.E.x < 0) -1 else 1;
-                const u_e = kerrz.orbits.plungingFourVelocity(T, c.metric, r_e);
-                const eps_e = localEnergy(T, c.a, r_e, lambda, carter, ray.kr_sign_e * sign_e, u_e);
-                const e_local = A.mult(ray.E, eps_e);
-                g_hat = A.div(.one, e_local);
-                if (c.limb_darkening) cos_e = A.div(A.mult(A.abs(ray.E), A.sqrt(carter)), A.mult(r_e, e_local));
+                const cos_e: ?T = if (c.limb_darkening) A.div(
+                    A.mult(A.sqrt(carter), src.orb.energyFactor()),
+                    A.mult(r_e, A.abs(A.sub(.one, A.mult(src.orb.omega, lambda)))),
+                ) else null;
+                return .{ .g_hat = A.div(src.redshiftFactor(lambda), e_abs), .cos_e = cos_e };
             }
-            return .{ .g_hat = g_hat, .cos_e = cos_e };
+            // Plunging emitter (u^r != 0):
+            //     E_local(emitter) = E (u^t - lambda u^phi - (p_r / E) u^r),
+            //     cos theta_e = sqrt(Q) / (r_e E_local),  sqrt(Q) = |E| sqrt(carter),
+            // with the sign of p_r / E from the photon's radial direction
+            // and sign(E) (E < 0 is possible inside the ergosphere).
+            const sign_e: f64 = if (ray.E.x < 0) -1 else 1;
+            const u_e = kerrz.orbits.plungingFourVelocity(T, c.metric, r_e);
+            const eps_e = localEnergy(T, c.a, r_e, lambda, carter, ray.kr_sign_e * sign_e, u_e);
+            const e_local = A.mult(ray.E, eps_e);
+            const cos_e: ?T = if (c.limb_darkening)
+                A.div(A.mult(A.abs(ray.E), A.sqrt(carter)), A.mult(r_e, e_local))
+            else
+                null;
+            return .{ .g_hat = A.div(.one, e_local), .cos_e = cos_e };
         }
     };
 }

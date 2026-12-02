@@ -39,8 +39,8 @@ pub fn gaussLegendre(nodes: []f64, weights: []f64) void {
 }
 
 test "gauss-legendre integrates polynomials exactly" {
-    var x: [7]f64 = undefined;
-    var w: [7]f64 = undefined;
+    var x: [7]f64 = @splat(0);
+    var w: [7]f64 = @splat(0);
     gaussLegendre(&x, &w);
     var sum_w: f64 = 0;
     var sum_x12: f64 = 0;

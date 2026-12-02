@@ -111,33 +111,31 @@ pub fn GasFrame(comptime T: type) type {
                 A.div(A.mult(l.sqrt_grr, u.r), gamma),
                 A.div(A.mult(l.sqrt_gphph, A.sub(u.ph, A.mult(l.omega, u.t))), gamma),
             };
-            var f: Self = .{
+            const boost_k = A.div(A.powi(gamma, 2), A.add(gamma, .one));
+            // A photon arriving from the black hole moves radially outward
+            // in the LNRF; its source direction in the comoving frame:
+            const k = toComoving(gamma, beta, boost_k, .one, .{ .one, .zero });
+            const e1 = [2]T{ A.div(k.v[0], k.t).neg(), A.div(k.v[1], k.t).neg() };
+            return .{
                 .lnrf = l,
                 .gamma = gamma,
                 .beta = beta,
-                .boost_k = A.div(A.powi(gamma, 2), A.add(gamma, .one)),
-                .e1 = undefined,
-                .e2 = undefined,
+                .boost_k = boost_k,
+                .e1 = e1,
+                .e2 = .{ e1[1], e1[0].neg() },
             };
-            // A photon arriving from the black hole moves radially outward
-            // in the LNRF; its source direction in the comoving frame:
-            const k = f.toComoving(.one, .{ .one, .zero });
-            const e1 = [2]T{ A.div(k.v[0], k.t).neg(), A.div(k.v[1], k.t).neg() };
-            f.e1 = e1;
-            f.e2 = .{ e1[1], e1[0].neg() };
-            return f;
         }
 
         const Vec = struct { t: T, v: [2]T };
 
         /// LNRF -> comoving components of a four-vector (in-plane part; the
         /// theta component is unchanged).
-        fn toComoving(self: Self, kt: T, kv: [2]T) Vec {
-            const bk = A.add(A.mult(self.beta[0], kv[0]), A.mult(self.beta[1], kv[1]));
-            const c = A.sub(A.mult(self.boost_k, bk), A.mult(self.gamma, kt));
+        fn toComoving(gamma: T, beta: [2]T, boost_k: T, kt: T, kv: [2]T) Vec {
+            const bk = A.add(A.mult(beta[0], kv[0]), A.mult(beta[1], kv[1]));
+            const c = A.sub(A.mult(boost_k, bk), A.mult(gamma, kt));
             return .{
-                .t = A.mult(self.gamma, A.sub(kt, bk)),
-                .v = .{ A.add(kv[0], A.mult(c, self.beta[0])), A.add(kv[1], A.mult(c, self.beta[1])) },
+                .t = A.mult(gamma, A.sub(kt, bk)),
+                .v = .{ A.add(kv[0], A.mult(c, beta[0])), A.add(kv[1], A.mult(c, beta[1])) },
             };
         }
 

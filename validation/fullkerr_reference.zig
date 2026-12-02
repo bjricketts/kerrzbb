@@ -28,7 +28,7 @@ pub fn main() !void {
     var args = try std.process.argsWithAllocator(allocator);
     defer args.deinit();
     _ = args.next();
-    var v: [10]f64 = undefined;
+    var v: [10]f64 = @splat(0);
     for (&v, 0..) |*x, i| {
         const s = args.next() orelse {
             std.debug.print("expected 10 arguments: a incl M mdot delta_j fcol fcol_isco xi D r_out (got {d})\n", .{i});
@@ -61,7 +61,7 @@ pub fn main() !void {
     const eta = kbb.disc.etaFromDeltaJ(D0, params.a, params.plunging.?.delta_j).x;
     std.debug.print("r_isco = {d:.6}, eta(delta_J) = {d:.6}, samples = {d}\n", .{ r_isco, eta, samples.len });
 
-    var out_buf: [4096]u8 = undefined;
+    var out_buf: [4096]u8 = @splat(0);
     var w = std.fs.File.stdout().writer(&out_buf);
     const out = &w.interface;
     try out.print("# E_lo E_hi total inside outside  (photons cm^-2 s^-1 per bin, N(E_mid) dE)\n", .{});

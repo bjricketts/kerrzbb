@@ -60,8 +60,8 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var xg: [24]f64 = undefined;
-    var wg: [24]f64 = undefined;
+    var xg: [24]f64 = @splat(0);
+    var wg: [24]f64 = @splat(0);
     kbb.quadrature.gaussLegendre(&xg, &wg);
 
     for ([_]f64{ 0.001, 0.5, 0.9, 0.998, 0.9999 }) |a_val| {

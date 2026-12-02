@@ -148,9 +148,9 @@ fn Setup(comptime T: type) type {
             /// the equatorial plane.
             captured: bool,
             escaped: bool,
-            /// The trace (valid unless `captured`); needed for the redshift
-            /// of plunging emitters.
-            res: kerrz.TraceResult(T),
+            /// The trace, needed for the redshift of plunging emitters; null
+            /// for a ray kerrz cannot trace, which counts as captured.
+            res: ?kerrz.TraceResult(T),
         };
 
         /// First equatorial crossing of the ray with impact parameters
@@ -162,7 +162,7 @@ fn Setup(comptime T: type) type {
             var k: usize = 0;
             while (trace_guard.unsafe(self.a.x, geod.eta.x, geod.lambda.x, self.x_obs.r.x)) : (k += 1) {
                 if (k == trace_guard.nudges.len) {
-                    return .{ .r = .zero, .geod = geod, .captured = true, .escaped = false, .res = undefined };
+                    return .{ .r = .zero, .geod = geod, .captured = true, .escaped = false, .res = null };
                 }
                 const f: T = .promote(1.0 + trace_guard.nudges[k]);
                 geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, A.mult(alpha, f), A.mult(beta, f));
@@ -186,7 +186,7 @@ fn Setup(comptime T: type) type {
                 const em = self.emission(hit.r, hit.geod.lambda, hit.geod.eta);
                 return .{ .g = em.g, .cos_em = em.cos_em };
             }
-            const g = kerrz.redshift.keplerianRedshiftAsymptotic(T, self.metric, hit.geod, hit.res);
+            const g = kerrz.redshift.keplerianRedshiftAsymptotic(T, self.metric, hit.geod, hit.res.?);
             return .{ .g = g, .cos_em = A.div(A.mult(g, A.sqrt(hit.geod.eta)), hit.r) };
         }
 

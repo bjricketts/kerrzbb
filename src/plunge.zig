@@ -350,37 +350,42 @@ pub fn Disc(comptime T: type) type {
             const sqrt_alpha = @sqrt(self.opts.alpha);
             const r_i_cgs = A.mult(self.r_isco, self.r_g);
             const q = A.div(self.mdot, A.mult(.promote(2 * std.math.pi * sqrt_alpha), r_i_cgs));
+            const max_iter = 200;
             var kappa: T = .promote(kappa_es);
-            var cs: T = undefined;
-            var tc: T = undefined;
-            for (0..200) |_| {
-                const tq = A.sqrt(A.sqrt(A.mult(A.mult(.promote(3.0 / 8.0), kappa), A.mult(q, tr4))));
-                const coef_a = A.mult(.promote(if (self.opts.gas_pressure) b_gas else 0.0), tq);
-                // B; zero without radiation pressure.
-                const coef_b: T = if (self.opts.radiation_pressure) A.div(
-                    A.mult(A.mult(.promote(sigma_sb / (2 * c_light)), A.mult(kappa, tr4)), A.powi(r_i_cgs, 2)),
-                    self.sqrt_2gmri,
-                ) else .zero;
-                // Newton on g(c) = c^(9/4) - B c^(5/4) - A.
-                cs = A.add(A.exp(A.mult(.promote(4.0 / 9.0), A.log(A.add(coef_a, .promote(1e-300))))), coef_b);
-                for (0..60) |_| {
-                    const c14 = A.sqrt(A.sqrt(cs));
-                    const c54 = A.mult(cs, c14);
-                    const g = A.sub(A.sub(A.mult(cs, c54), A.mult(coef_b, c54)), coef_a);
-                    const dg = A.sub(A.mult(.promote(2.25), c54), A.mult(A.mult(.promote(1.25), coef_b), c14));
-                    const step = A.div(g, dg);
-                    cs = A.sub(cs, step);
-                    if (@abs(step.x) <= 1e-15 * cs.x) break;
-                }
-                tc = A.div(tq, A.sqrt(A.sqrt(cs)));
-                const sigma_i = A.div(q, cs);
-                const h_i = A.div(A.mult(cs, A.powi(r_i_cgs, 2)), self.sqrt_2gmri);
-                const next = self.opacity(A.div(sigma_i, h_i), tc);
-                const done = @abs(next.x / kappa.x - 1) < 1e-14;
+            var iter: usize = 1;
+            while (true) : (iter += 1) {
+                const st = self.closureAtOpacity(kappa, q, tr4, r_i_cgs);
+                const sigma_i = A.div(q, st.cs);
+                const h_i = A.div(A.mult(st.cs, A.powi(r_i_cgs, 2)), self.sqrt_2gmri);
+                const next = self.opacity(A.div(sigma_i, h_i), st.tc);
+                const done = @abs(next.x / kappa.x - 1) < 1e-14 or iter == max_iter;
                 kappa = A.sqrt(A.mult(kappa, next));
-                if (done) break;
+                if (done) return .{ .tc = st.tc, .eps0 = A.mult(.promote(sqrt_alpha / c_light), st.cs) };
             }
-            return .{ .tc = tc, .eps0 = A.mult(.promote(sqrt_alpha / c_light), cs) };
+        }
+
+        /// c_s,I and T_c,I at a fixed opacity `kappa`: the root of
+        /// c_s^(9/4) - B c_s^(5/4) - A = 0 by Newton's method (see `iscoState`).
+        fn closureAtOpacity(self: Self, kappa: T, q: T, tr4: T, r_i_cgs: T) struct { cs: T, tc: T } {
+            const tq = A.sqrt(A.sqrt(A.mult(A.mult(.promote(3.0 / 8.0), kappa), A.mult(q, tr4))));
+            const coef_a = A.mult(.promote(if (self.opts.gas_pressure) b_gas else 0.0), tq);
+            // B; zero without radiation pressure.
+            const coef_b: T = if (self.opts.radiation_pressure) A.div(
+                A.mult(A.mult(.promote(sigma_sb / (2 * c_light)), A.mult(kappa, tr4)), A.powi(r_i_cgs, 2)),
+                self.sqrt_2gmri,
+            ) else .zero;
+            // Newton on g(c) = c^(9/4) - B c^(5/4) - A, from c = A^(4/9) + B.
+            var cs = A.add(A.exp(A.mult(.promote(4.0 / 9.0), A.log(A.add(coef_a, .promote(1e-300))))), coef_b);
+            for (0..60) |_| {
+                const c14 = A.sqrt(A.sqrt(cs));
+                const c54 = A.mult(cs, c14);
+                const g = A.sub(A.sub(A.mult(cs, c54), A.mult(coef_b, c54)), coef_a);
+                const dg = A.sub(A.mult(.promote(2.25), c54), A.mult(A.mult(.promote(1.25), coef_b), c14));
+                const step = A.div(g, dg);
+                cs = A.sub(cs, step);
+                if (@abs(step.x) <= 1e-15 * cs.x) break;
+            }
+            return .{ .cs = cs, .tc = A.div(tq, A.sqrt(A.sqrt(cs))) };
         }
 
         /// Central temperature (cubic Hermite in y on the RK4 grid).
@@ -526,7 +531,7 @@ test "profile derivatives match finite differences" {
     const v0 = [N]f64{ 0.3, 8.5, 1.2, 0.04 }; // a, M, Mdot, delta_J
     const make = struct {
         fn f(comptime U: type, v: [N]f64, seed: bool) !Disc(U) {
-            var s: [N]U = undefined;
+            var s: [N]U = @splat(.zero);
             inline for (0..N) |j| {
                 s[j] = .promote(v[j]);
                 if (U.N > 0 and seed) s[j].dx[j % @max(U.N, 1)] = 1;

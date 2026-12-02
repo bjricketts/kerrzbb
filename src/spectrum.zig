@@ -329,13 +329,7 @@ pub fn Spectrum(comptime T: type) type {
                     lift(T, smp.cos_em, params),
                 ) orelse continue;
                 const x0 = em.x0;
-                var e: Emitter(T) = .{
-                    .weight = em.weight,
-                    .x0 = x0.x,
-                    .dx0 = undefined,
-                };
-                inline for (0..T.N) |j| e.dx0[j] = x0.dx[j];
-                emitters[n_emit] = e;
+                emitters[n_emit] = .{ .weight = em.weight, .x0 = x0.x, .dx0 = x0.dx };
                 n_emit += 1;
             }
             std.mem.sort(Emitter(T), emitters[0..n_emit], {}, Emitter(T).lessThan);
@@ -534,7 +528,7 @@ test "total photon flux matches the analytic Planck integral" {
 test "multi-temperature slope N ~ E^-2/3 between T_out and T_max" {
     const p = defaultParams(D0);
     const edges = [_]f64{ 1.0e-3, 1.001e-3, 2.0e-3, 2.002e-3 };
-    var out: [3]D0 = undefined;
+    var out: [3]D0 = @splat(.zero);
     try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image });
     const n1 = out[0].x / 1e-6;
     const n2 = out[2].x / 2e-6;
@@ -544,8 +538,8 @@ test "multi-temperature slope N ~ E^-2/3 between T_out and T_max" {
 
 test "limb darkening brightens low and dims high inclinations" {
     const edges = [_]f64{ 0.5, 5.0 };
-    var iso: [1]D0 = undefined;
-    var ld: [1]D0 = undefined;
+    var iso: [1]D0 = @splat(.zero);
+    var ld: [1]D0 = @splat(.zero);
     inline for (.{ 20.0, 80.0 }, .{ true, false }) |i_deg, brighter| {
         var p = defaultParams(D0);
         p.incl = .promote(std.math.degreesToRadians(i_deg));
@@ -567,7 +561,7 @@ test "spectrum derivatives match finite differences for every parameter" {
 
     const Build = struct {
         fn params(comptime T: type, v: [N]f64, seed: bool) Params(T) {
-            var s: [N]T = undefined;
+            var s: [N]T = @splat(.zero);
             inline for (0..N) |j| {
                 s[j] = .promote(v[j]);
                 if (T.N > 0 and seed) s[j].dx[j % @max(T.N, 1)] = 1;
@@ -586,7 +580,7 @@ test "spectrum derivatives match finite differences for every parameter" {
         }
     };
 
-    var dual_out: [n_bins]D = undefined;
+    var dual_out: [n_bins]D = @splat(.zero);
     try photonFlux(D, testing.allocator, Build.params(D, values, true), &edges, &dual_out, .{ .image = test_image });
 
     for (0..N) |j| {
@@ -594,8 +588,8 @@ test "spectrum derivatives match finite differences for every parameter" {
         var vm = values;
         vp[j] += steps[j] * @max(1.0, @abs(values[j]));
         vm[j] -= steps[j] * @max(1.0, @abs(values[j]));
-        var op: [n_bins]D0 = undefined;
-        var om: [n_bins]D0 = undefined;
+        var op: [n_bins]D0 = @splat(.zero);
+        var om: [n_bins]D0 = @splat(.zero);
         try photonFlux(D0, testing.allocator, Build.params(D0, vp, false), &edges, &op, .{ .image = test_image });
         try photonFlux(D0, testing.allocator, Build.params(D0, vm, false), &edges, &om, .{ .image = test_image });
         for (0..n_bins) |b| {
@@ -684,8 +678,8 @@ fn plungingParams(comptime T: type) Params(T) {
 
 test "plunging with zero stress reproduces kerrbb with eta = 0" {
     const edges = [_]f64{ 0.05, 0.3, 1.0, 3.0, 8.0, 20.0 };
-    var ref: [edges.len - 1]D0 = undefined;
-    var out: [edges.len - 1]D0 = undefined;
+    var ref: [edges.len - 1]D0 = @splat(.zero);
+    var out: [edges.len - 1]D0 = @splat(.zero);
     var p = plungingParams(D0);
     p.plunging.?.delta_j = .zero;
     try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image });
@@ -743,7 +737,7 @@ test "plunging spectrum derivatives match finite differences for every parameter
 
     const Build = struct {
         fn params(comptime T: type, v: [N]f64, seed: bool) Params(T) {
-            var s: [N]T = undefined;
+            var s: [N]T = @splat(.zero);
             inline for (0..N) |j| {
                 s[j] = .promote(v[j]);
                 if (T.N > 0 and seed) s[j].dx[j % @max(T.N, 1)] = 1;
@@ -763,7 +757,7 @@ test "plunging spectrum derivatives match finite differences for every parameter
         }
     };
 
-    var dual_out: [n_bins]D = undefined;
+    var dual_out: [n_bins]D = @splat(.zero);
     try photonFlux(D, testing.allocator, Build.params(D, values, true), &edges, &dual_out, .{ .image = test_image });
 
     for (0..N) |j| {
@@ -771,8 +765,8 @@ test "plunging spectrum derivatives match finite differences for every parameter
         var vm = values;
         vp[j] += steps[j] * @max(1.0, @abs(values[j]));
         vm[j] -= steps[j] * @max(1.0, @abs(values[j]));
-        var op: [n_bins]D0 = undefined;
-        var om: [n_bins]D0 = undefined;
+        var op: [n_bins]D0 = @splat(.zero);
+        var om: [n_bins]D0 = @splat(.zero);
         try photonFlux(D0, testing.allocator, Build.params(D0, vp, false), &edges, &op, .{ .image = test_image });
         try photonFlux(D0, testing.allocator, Build.params(D0, vm, false), &edges, &om, .{ .image = test_image });
         for (0..n_bins) |b| {
@@ -788,7 +782,7 @@ test "plunging spectrum derivatives match finite differences for every parameter
 
 test "invalid plunging combinations are rejected" {
     const edges = [_]f64{ 1.0, 2.0 };
-    var out: [1]D0 = undefined;
+    var out: [1]D0 = @splat(.zero);
     var p = plungingParams(D0);
     p.eta = .promote(0.1);
     try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
@@ -816,11 +810,11 @@ test "plunging with zero stress and no irradiation of the plunging gas is kerrbb
     p.returning_radiation = true;
     p.limb_darkening = true;
     const ret: returning.Options = .{ .n_radii = 16, .n_psi = 16, .n_chi = 8, .n_inner = 8, .n_psi_inner = 8, .irradiate_plunging = false };
-    var out: [4]D0 = undefined;
+    var out: [4]D0 = @splat(.zero);
     try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .returning = ret });
     var q = p;
     q.plunging = null;
-    var ref: [4]D0 = undefined;
+    var ref: [4]D0 = @splat(.zero);
     try photonFlux(D0, testing.allocator, q, &edges, &ref, .{ .image = test_image, .returning = ret });
     for (ref, out) |r, o| try testing.expectApproxEqRel(r.x, o.x, 1e-12);
 

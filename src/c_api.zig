@@ -358,23 +358,23 @@ test "C API evaluates and reports errors" {
     opts.n_rho = 32;
     opts.n_outer = 16;
     const edges = [_]f64{ 0.5, 1.0, 5.0 };
-    var flux: [2]f64 = undefined;
-    var jac: [4]f64 = undefined;
+    var flux: [2]f64 = @splat(0);
+    var jac: [4]f64 = @splat(0);
     const mask: u32 = (1 << @intFromEnum(Parameter.a)) | (1 << @intFromEnum(Parameter.fcol));
     try testing.expectEqual(@as(c_int, 2), kzbb_free_count(mask));
     try testing.expectEqual(@as(c_int, 0), kzbb_evaluate(&p, mask, &edges, 2, &flux, &jac, &opts));
     try testing.expect(flux[0] > 0 and flux[1] > 0);
 
-    var ref: [2]f64 = undefined;
-    var ref_jac: [4]f64 = undefined;
+    var ref: [2]f64 = @splat(0);
+    var ref_jac: [4]f64 = @splat(0);
     try kerrzbb.evaluate(testing.allocator, .{ .a = 0.9, .incl = 45, .mass = 10, .mdot = 1, .distance = 10 }, kerrzbb.FreeSet.initMany(&.{ .a, .fcol }), &edges, &ref, &ref_jac, toOptions(opts));
     try testing.expectEqualSlices(f64, &ref, &flux);
     try testing.expectEqualSlices(f64, &ref_jac, &jac);
 
     const model = kzbb_model_create(&opts) orelse return error.ModelCreateFailed;
     defer kzbb_model_destroy(model);
-    var flux_m: [2]f64 = undefined;
-    var jac_m: [4]f64 = undefined;
+    var flux_m: [2]f64 = @splat(0);
+    var jac_m: [4]f64 = @splat(0);
     try testing.expectEqual(@as(c_int, 0), kzbb_model_evaluate(model, &p, mask, &edges, 2, &flux_m, &jac_m));
     try testing.expectEqualSlices(f64, &flux, &flux_m);
     try testing.expectEqualSlices(f64, &jac, &jac_m);
@@ -414,8 +414,8 @@ test "C API plunging mode" {
     opts.n_outer = 16;
     opts.n_plunge = 24;
     const edges = [_]f64{ 0.5, 2.0, 8.0 };
-    var flux: [2]f64 = undefined;
-    var jac: [6]f64 = undefined;
+    var flux: [2]f64 = @splat(0);
+    var jac: [6]f64 = @splat(0);
     const bit = struct {
         fn of(par: Parameter) u32 {
             return @as(u32, 1) << @intFromEnum(par);
@@ -424,8 +424,8 @@ test "C API plunging mode" {
     const mask = bit(.a) | bit(.delta_j) | bit(.xi);
     try testing.expectEqual(@as(c_int, 0), kzbb_evaluate(&p, mask, &edges, 2, &flux, &jac, &opts));
 
-    var ref: [2]f64 = undefined;
-    var ref_jac: [6]f64 = undefined;
+    var ref: [2]f64 = @splat(0);
+    var ref_jac: [6]f64 = @splat(0);
     try kerrzbb.evaluate(testing.allocator, .{
         .a = 0.3,
         .incl = 55,
