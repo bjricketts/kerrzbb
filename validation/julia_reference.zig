@@ -31,10 +31,14 @@ const cases = [_]Case{
 const plunging_cases = [_]Case{
     .{ .name = "plunging, MAXI J1820-like", .n_bins = 24, .params = .{ .a = 0.2, .incl = 35, .mass = 8.5, .mdot = 1.0, .distance = 3, .fcol = 1.7, .norm = 1.2, .plunging = true, .delta_j = 0.04, .fcol_isco = 1.8, .xi = 1.7 } },
     .{ .name = "plunging, retrograde, limb-darkened", .n_bins = 16, .params = .{ .a = -0.5, .incl = 60, .mass = 10, .mdot = 0.6, .distance = 5, .fcol = 1.6, .norm = 0.8, .plunging = true, .delta_j = 0.06, .fcol_isco = 2.0, .xi = 0.5, .limb_darkening = true } },
+    .{ .name = "plunging, returning radiation", .n_bins = 16, .params = .{ .a = 0.7, .incl = 45, .mass = 10, .mdot = 0.8, .distance = 5, .fcol = 1.7, .norm = 1.0, .plunging = true, .delta_j = 0.04, .fcol_isco = 1.8, .xi = 1.0, .returning_radiation = true } },
 };
 
 /// Coarser than the defaults to keep the Julia test quick; shared by both sides.
-const options: kerrbb.Options = .{ .image = .{ .n_theta = 48, .n_rho = 32, .n_outer = 16, .n_plunge = 24 } };
+const options: kerrbb.Options = .{
+    .image = .{ .n_theta = 48, .n_rho = 32, .n_outer = 16, .n_plunge = 24 },
+    .returning = .{ .n_radii = 24, .n_psi = 24, .n_chi = 12, .n_inner = 12, .n_psi_inner = 16 },
+};
 
 /// Zig `Parameter` order -> KerrzBBModel order (K first).
 const julia_order = [_]kerrbb.Parameter{ .norm, .eta, .a, .incl, .mass, .mdot, .distance, .fcol };
@@ -56,10 +60,10 @@ fn writeCases(
     const n_free = free.count();
     try w.print("const {s} = (\n    version = \"{s}\",\n", .{ name, std.mem.span(kbb.c_api.kzbb_version()) });
     const o = options;
-    try w.print("    options = (n_theta = {d}, n_rho = {d}, n_outer = {d}, n_energy = {d}, r_break = {e}, r_out = {e}, observer_distance = {e}, n_radii = {d}, n_psi = {d}, n_chi = {d}, r_max = {e}, n_threads = {d}, energy_grid = {d}, grid_step = {e}, n_plunge = {d}),\n", .{
+    try w.print("    options = (n_theta = {d}, n_rho = {d}, n_outer = {d}, n_energy = {d}, r_break = {e}, r_out = {e}, observer_distance = {e}, n_radii = {d}, n_psi = {d}, n_chi = {d}, r_max = {e}, n_threads = {d}, energy_grid = {d}, grid_step = {e}, n_plunge = {d}, n_plunge_radii = {d}, n_plunge_psi = {d}),\n", .{
         o.image.n_theta, o.image.n_rho,     o.image.n_outer,   o.n_energy,           o.image.r_break, o.image.r_out,
         o.image.observer_distance, o.returning.n_radii, o.returning.n_psi, o.returning.n_chi, o.returning.r_max, o.n_threads,
-        @intFromBool(o.energy_grid), o.grid_step, o.image.n_plunge,
+        @intFromBool(o.energy_grid), o.grid_step, o.image.n_plunge, o.returning.n_inner, o.returning.n_psi_inner,
     });
     try w.writeAll("    parameters = (");
     for (order, 0..) |param, k| {

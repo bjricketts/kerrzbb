@@ -47,6 +47,8 @@ pub const Options = extern struct {
     horizon_offset: f64,
     plunge_alpha: f64,
     plunge_steps: usize,
+    n_plunge_radii: usize,
+    n_plunge_psi: usize,
 };
 
 pub const Status = enum(c_int) {
@@ -103,6 +105,9 @@ fn toOptions(o: Options) kerrbb.Options {
             .n_psi = o.n_psi,
             .n_chi = o.n_chi,
             .r_max = o.r_max,
+            .n_inner = o.n_plunge_radii,
+            .n_psi_inner = o.n_plunge_psi,
+            .horizon_offset = o.horizon_offset,
         },
         .n_energy = o.n_energy,
         .n_threads = o.n_threads,
@@ -116,7 +121,7 @@ fn validOptions(o: Options) bool {
         o.n_energy <= 32 and o.n_radii >= 3 and o.n_psi >= 2 and o.n_chi >= 1 and
         o.r_break > 0 and o.r_out > o.r_break and o.observer_distance > o.r_out and
         o.r_max > 0 and o.grid_step > 0 and o.n_plunge >= 2 and o.horizon_offset > 0.011 and
-        o.plunge_alpha > 0 and o.plunge_steps >= 8;
+        o.plunge_alpha > 0 and o.plunge_steps >= 8 and o.n_plunge_radii >= 3 and o.n_plunge_psi >= 2;
 }
 
 export fn kzbb_default_options() Options {
@@ -140,6 +145,8 @@ export fn kzbb_default_options() Options {
         .horizon_offset = d.image.horizon_offset,
         .plunge_alpha = d.plunge.alpha,
         .plunge_steps = d.plunge.n_steps,
+        .n_plunge_radii = d.returning.n_inner,
+        .n_plunge_psi = d.returning.n_psi_inner,
     };
 }
 
@@ -308,7 +315,7 @@ export fn kzbb_status_string(code: c_int) [*:0]const u8 {
         .spin_out_of_range => "spin outside 1e-3 <= |a| <= 0.9999",
         .inclination_out_of_range => "inclination outside 0 < i <= 89 degrees",
         .inner_radius_below_isco => "r_in is below the marginally stable orbit",
-        .invalid_parameter => "invalid parameter (eta < 0, a non-positive mass, accretion rate, distance or fcol, or with plunging: eta != 0, use_r_in, returning radiation, delta_j < 0, xi < 0 or fcol_isco <= 0)",
+        .invalid_parameter => "invalid parameter (eta < 0, a non-positive mass, accretion rate, distance or fcol, or with plunging: eta != 0, use_r_in, delta_j < 0, xi < 0 or fcol_isco <= 0)",
         .free_inner_radius_without_value => "r_in is free but use_r_in is 0",
         .reserved_7 => "unused status code",
         .contour_failed => "ray tracing failed to locate a disc contour (usually |a| < ~0.01 near edge-on)",

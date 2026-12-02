@@ -6,8 +6,9 @@
  * Optionally includes emission from inside the ISCO (the plunging region),
  * as in fullkerr (Mummery et al. 2024): set plunging = 1 and give delta_j,
  * fcol_isco and xi. In that mode mdot is the true accretion rate (fullkerr's
- * convention) rather than kerrbb's Mdot_eff = (1 + eta) Mdot, eta must be 0,
- * use_r_in must be 0 and returning radiation off.
+ * convention) rather than kerrbb's Mdot_eff = (1 + eta) Mdot, eta must be 0
+ * and use_r_in 0. With returning radiation, the plunging region irradiates
+ * the disc and is itself irradiated.
  *
  * All functions are thread-safe and hold no global state.
  */
@@ -61,6 +62,8 @@ typedef struct {
     double horizon_offset;    /* plunging: the image ends at r_+ (1 + horizon_offset), > 0.011 */
     double plunge_alpha;      /* plunging: viscosity alpha setting the ISCO radial velocity */
     size_t plunge_steps;      /* plunging: RK4 steps of the intra-ISCO thermodynamics */
+    size_t n_plunge_radii;    /* plunging + returning radiation: nodes inside the ISCO */
+    size_t n_plunge_psi;      /* plunging + returning radiation: polar nodes towards the plunging region */
 } kzbb_Options;
 
 /* A model with a cache of the ray tracing: repeated calls that change only

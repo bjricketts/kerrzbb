@@ -70,6 +70,8 @@ class _Options(ctypes.Structure):
         ("horizon_offset", ctypes.c_double),
         ("plunge_alpha", ctypes.c_double),
         ("plunge_steps", ctypes.c_size_t),
+        ("n_plunge_radii", ctypes.c_size_t),
+        ("n_plunge_psi", ctypes.c_size_t),
     ]
 
 
@@ -123,8 +125,8 @@ class KerrzBB:
     Keyword options override the numerical defaults: n_theta, n_rho, n_outer,
     n_energy, r_break, r_out, observer_distance (image), n_radii, n_psi, n_chi,
     r_max (returning radiation), n_threads (0: one per CPU), energy_grid,
-    grid_step, n_plunge, horizon_offset, plunge_alpha, plunge_steps (plunging
-    region). Calls that change only mass, mdot, distance, fcol, eta, norm,
+    grid_step, n_plunge, horizon_offset, plunge_alpha, plunge_steps,
+    n_plunge_radii, n_plunge_psi (plunging region). Calls that change only mass, mdot, distance, fcol, eta, norm,
     delta_j, fcol_isco or xi reuse the cached ray tracing. An instance is not
     thread-safe.
     """
@@ -196,8 +198,9 @@ class KerrzBB:
         With `plunging=True` the model includes emission from inside the ISCO
         (fullkerr, Mummery et al. 2024), parameterised by the ISCO stress
         `delta_j`, the ISCO colour correction `fcol_isco` and its index `xi`;
-        `mdot` is then the true accretion rate, `eta` must be 0, `r_in` None
-        and `returning_radiation` False. The parameters that can be free are
+        `mdot` is then the true accretion rate, `eta` must be 0 and `r_in`
+        None. With `returning_radiation` the plunging region also irradiates
+        the disc and is irradiated itself. The parameters that can be free are
         KERRBB_PARAMETERS without plunging and PLUNGING_PARAMETERS with it.
         """
         edges = np.ascontiguousarray(edges, dtype=np.float64)

@@ -51,9 +51,10 @@ pub fn Params(comptime T: type) type {
         limb_darkening: bool = false,
         /// Self-irradiation (kerrbb `rflag`), Appendix D.
         returning_radiation: bool = false,
-        /// Emission from inside the ISCO (see plunge.zig). Requires eta = 0,
-        /// r_in = null and no returning radiation, and changes the meaning of
-        /// `mdot` to the true accretion rate.
+        /// Emission from inside the ISCO (see plunge.zig). Requires eta = 0
+        /// and r_in = null, and changes the meaning of `mdot` to the true
+        /// accretion rate. With returning radiation the plunging region also
+        /// irradiates the disc and is itself irradiated (returning.zig).
         plunging: ?plunge.Parameters(T) = null,
     };
 }
@@ -63,7 +64,7 @@ fn checkParams(comptime T: type, params: Params(T)) Error!void {
         params.distance.x <= 0 or params.fcol.x <= 0)
         return Error.InvalidParameter;
     if (params.plunging) |pp| {
-        if (!pp.valid() or params.eta.x != 0 or params.r_in != null or params.returning_radiation)
+        if (!pp.valid() or params.eta.x != 0 or params.r_in != null)
             return Error.InvalidParameter;
     }
 }
@@ -74,6 +75,27 @@ fn checkPlungeOptions(comptime T: type, params: Params(T), opts: Options) Error!
     const po = opts.plunge;
     if (!(po.alpha > 0 and po.n_steps >= 8 and po.end_offset > 0 and
         opts.image.horizon_offset > po.end_offset)) return Error.InvalidOptions;
+    if (params.returning_radiation) {
+        const ro = opts.returning;
+        if (!(ro.n_inner >= 3 and ro.n_psi_inner >= 2 and ro.horizon_offset > 0.011 and
+            ro.horizon_offset > po.end_offset)) return Error.InvalidOptions;
+    }
+}
+
+/// The self-irradiated profile; in plunging mode with eta(delta_J) and the
+/// intrinsic flux of the plunging region as the source inside the ISCO.
+fn solveProfile(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    params: Params(T),
+    kernel: returning.Kernel(T),
+    r_in: T,
+    plunge_opts: plunge.Options,
+) Error!returning.Profile(T) {
+    const pp = params.plunging orelse return returning.solve(T, allocator, kernel, params.eta, null);
+    const d = try plunge.Disc(T).init(allocator, params.a, r_in, params.mass, params.mdot, pp, plunge_opts);
+    defer d.deinit();
+    return returning.solve(T, allocator, kernel, d.eta, d);
 }
 
 /// Per-sample emission: the local flux ftilde, and the emitter's weight
@@ -117,7 +139,13 @@ fn EmissionModel(comptime T: type) type {
         }
 
         fn flux(self: Self, r: T) T {
-            if (self.plunging) |d| return d.flux(r);
+            if (self.plunging) |d| {
+                const pr = self.profile orelse return d.flux(r);
+                // Inside the ISCO: the exact intrinsic flux plus the
+                // re-emitted returning radiation.
+                if (d.inside(r)) return A.add(d.flux(r), pr.returningIn(r));
+                return pr.flux(r);
+            }
             if (self.profile) |pr| return pr.flux(r);
             return disc.fluxNoReturn(T, r, self.params.a, self.r_in, self.params.eta);
         }
@@ -321,6 +349,7 @@ pub fn Spectrum(comptime T: type) type {
             try checkParams(T, params);
             try checkPlungeOptions(T, params, opts);
             opts.image.plunging = params.plunging != null;
+            opts.returning.plunging = params.plunging != null;
 
             // Geometry with slots (a, i, r_in), or plain values.
             const G = if (T.N == 0) D0 else D3;
@@ -387,7 +416,7 @@ pub fn Spectrum(comptime T: type) type {
                 };
                 const kernel = try kernel_g.convert(T, allocator, Lift{ .p = params });
                 defer kernel.deinit();
-                profile = try returning.solve(T, allocator, kernel, params.eta);
+                profile = try solveProfile(T, allocator, params, kernel, r_in, opts.plunge);
             }
             return fromSamples(G, allocator, params, opts, samples, r_in, profile);
         }
@@ -631,6 +660,7 @@ pub fn imageSamples(
     try checkParams(D0, params);
     try checkPlungeOptions(D0, params, opts);
     opts.image.plunging = params.plunging != null;
+    opts.returning.plunging = params.plunging != null;
 
     const r_ms = disc.iscoRadius(D0, params.a);
     const r_in: D0 = if (params.r_in) |r| blk: {
@@ -646,7 +676,7 @@ pub fn imageSamples(
     if (params.returning_radiation) {
         const kernel = try returning.buildKernel(D0, allocator, params.a, r_in, params.limb_darkening, opts.returning);
         defer kernel.deinit();
-        profile = try returning.solve(D0, allocator, kernel, params.eta);
+        profile = try solveProfile(D0, allocator, params, kernel, r_in, opts.plunge);
     }
 
     const model = try EmissionModel(D0).init(allocator, params, r_in, profile, opts.plunge);
@@ -994,10 +1024,37 @@ test "invalid plunging combinations are rejected" {
     try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
     p = plungingParams(D0);
     p.returning_radiation = true;
-    try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
+    // The plunging region's kernel panel must end outside the intra-ISCO solution.
+    try testing.expectError(Error.InvalidOptions, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .returning = .{ .horizon_offset = 0.004 } }));
     p = plungingParams(D0);
     p.plunging.?.delta_j = .promote(-0.01);
     try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
     p = plungingParams(D0);
     try testing.expectError(Error.InvalidOptions, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .plunge = .{ .end_offset = 0.05 } }));
+}
+
+test "plunging with zero stress and no irradiation of the plunging gas is kerrbb with rflag" {
+    // delta_J = 0: no intrinsic emission inside the ISCO, eta = 0, Mdot_eff =
+    // Mdot. Without irradiation of the plunging gas nothing comes from inside
+    // the ISCO, so the spectrum is kerrbb's with returning radiation.
+    const edges = [_]f64{ 0.1, 0.5, 2.0, 6.0, 15.0 };
+    var p = plungingParams(D0);
+    p.plunging.?.delta_j = .zero;
+    p.returning_radiation = true;
+    p.limb_darkening = true;
+    const ret: returning.Options = .{ .n_radii = 16, .n_psi = 16, .n_chi = 8, .n_inner = 8, .n_psi_inner = 8, .irradiate_plunging = false };
+    var out: [4]D0 = undefined;
+    try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .returning = ret });
+    var q = p;
+    q.plunging = null;
+    var ref: [4]D0 = undefined;
+    try photonFlux(D0, testing.allocator, q, &edges, &ref, .{ .image = test_image, .returning = ret });
+    for (ref, out) |r, o| try testing.expectApproxEqRel(r.x, o.x, 1e-12);
+
+    // With irradiation, the plunging gas re-emits returning radiation even at
+    // delta_J = 0, so the spectrum rises.
+    var with = ret;
+    with.irradiate_plunging = true;
+    try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .returning = with });
+    for (ref, out) |r, o| try testing.expect(o.x > r.x);
 }

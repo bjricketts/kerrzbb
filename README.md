@@ -59,8 +59,13 @@ correction outside it. `mdot` is then the true accretion rate (still in
 1e18 g/s) rather than kerrbb's Mdot_eff = (1 + eta) Mdot. The intra-ISCO
 temperature follows from the adiabatic plunge with gas and radiation pressure
 (Appendix A of that paper), solved on the fly with derivatives in every
-parameter. `eta` must be 0, `r_in` unset and `rflag` off in this mode; the
-free parameters are `a, incl, mass, mdot, distance, fcol, norm, delta_j,
+parameter. `eta` must be 0 and `r_in` unset in this mode. With `rflag`, the
+plunging region irradiates the disc and is itself irradiated: rays that
+return to the plunging gas are absorbed and re-emitted thermally, as on the
+disc, which keeps the emitted flux continuous at the ISCO. The plunging
+region returns a larger fraction of its light than the disc does (12 % of
+its power against 4.5 % at a = 0.5), so it can double the returning flux the
+inner disc absorbs. The free parameters are `a, incl, mass, mdot, distance, fcol, norm, delta_j,
 fcol_isco, xi`. With the two bugs in the published fullkerr fixed (see
 PLAN.md), kerrzbb agrees with it within 0.25 % above 0.5 keV
 (`python validation/fullkerr_compare.py --fullkerr /path/to/fullkerr`).

@@ -17,7 +17,8 @@
 // 2024): a, i [deg], Mbh [M_sun], Mdd [1e18 g/s, the true accretion rate],
 // Dbh [kpc], hd (fcol outside the ISCO, fullkerr f1), deltaJ (ISCO stress),
 // hdI (fcol at the ISCO, fullkerr f2), xi (fcol = hdI (r_isco/r)^xi inside
-// the ISCO), lflag. No returning radiation.
+// the ISCO), rflag, lflag. With rflag the plunging region irradiates the
+// disc and is itself irradiated.
 //
 // Each model keeps one cached instance per process, so fits that vary only
 // Mbh, Mdd, Dbh, hd, eta (kerrzbb) or deltaJ, hdI, xi (kerrzbbpl) skip the
@@ -146,8 +147,8 @@ extern "C" void kerrzbbplxs(const double *energy, int nFlux, const double *param
     p.norm = 1.0;
     p.r_in = 0.0;
     p.use_r_in = 0;
-    p.returning_radiation = 0;
-    p.limb_darkening = std::lround(parameter[9]) > 0 ? 1 : 0;
+    p.returning_radiation = std::lround(parameter[9]) > 0 ? 1 : 0;
+    p.limb_darkening = std::lround(parameter[10]) > 0 ? 1 : 0;
     p.plunging = 1;
     p.delta_j = parameter[6];
     p.fcol_isco = parameter[7];

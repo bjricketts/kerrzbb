@@ -130,8 +130,7 @@ def test_plunging_value_and_jacobian():
 
 def test_plunging_errors_and_image():
     model = KerrzBB(**FAST, n_plunge=24)
-    for kwargs, free in ((dict(eta=0.1), ()), (dict(r_in=6.0), ()),
-                         (dict(returning_radiation=True), ()), ({}, ("eta",))):
+    for kwargs, free in ((dict(eta=0.1), ()), (dict(r_in=6.0), ()), ({}, ("eta",))):
         try:
             model(EDGES, **PLUNGE, **kwargs, plunging=True, free=free)
         except KerrzBBError:
@@ -156,3 +155,18 @@ def test_plunging_errors_and_image():
     flux = model(edges, **PLUNGE, plunging=True)
     # Midpoint rule against the model's Gauss-Legendre bins.
     np.testing.assert_allclose(dens * np.diff(edges), flux, rtol=2e-3)
+
+
+def test_plunging_with_returning_radiation():
+    model = KerrzBB(**FAST, n_plunge=24, n_radii=16, n_psi=16, n_chi=8,
+                    n_plunge_radii=8, n_plunge_psi=8)
+    plain = model(EDGES, **PLUNGE, plunging=True)
+    flux, jac = model(EDGES, **PLUNGE, plunging=True, returning_radiation=True,
+                      free=("a", "delta_j"))
+    assert np.all(flux > plain)
+    h = 1e-5
+    up = model(EDGES, **dict(PLUNGE, delta_j=PLUNGE["delta_j"] + h), plunging=True,
+               returning_radiation=True)
+    dn = model(EDGES, **dict(PLUNGE, delta_j=PLUNGE["delta_j"] - h), plunging=True,
+               returning_radiation=True)
+    np.testing.assert_allclose(jac[:, 1], (up - dn) / (2 * h), rtol=1e-4)

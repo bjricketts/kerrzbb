@@ -68,6 +68,8 @@ struct KerrzBBOptions
     horizon_offset::Cdouble
     plunge_alpha::Cdouble
     plunge_steps::Csize_t
+    n_plunge_radii::Csize_t
+    n_plunge_psi::Csize_t
 end
 
 const _handle = Ref{Ptr{Cvoid}}(C_NULL)
@@ -142,8 +144,9 @@ options are used instead of `options`.
 With `plunging = true` the model includes emission from inside the ISCO
 (fullkerr, Mummery et al. 2024), set by the ISCO stress `delta_j`, the ISCO
 colour correction `fcol_isco` and its index `xi`; `mdot` is then the true
-accretion rate, `eta` must be 0, `r_in` nothing and `returning_radiation`
-false. The parameters that can be free are `KERRBB_PARAMETERS` without
+accretion rate, `eta` must be 0 and `r_in` nothing; with
+`returning_radiation` the plunging region also irradiates the disc and is
+irradiated itself. The parameters that can be free are `KERRBB_PARAMETERS` without
 plunging and `PLUNGING_PARAMETERS` with it.
 """
 function kerrzbb_flux(
@@ -277,19 +280,20 @@ end
 "Non-fitted configuration carried by `KerrzBBPlungingModel`."
 struct KerrzBBPlungingConfig
     limb_darkening::Bool
+    returning_radiation::Bool
     cache::KerrzBBCache
 end
 
 """
     KerrzBBPlungingModel(; K, a, incl, mass, mdot, distance, fcol, delta_j,
                          fcol_isco, xi, limb_darkening = false,
-                         options = KerrzBBOptions())
+                         returning_radiation = false, options = KerrzBBOptions())
 
 Additive SpectralFitting.jl model with emission from inside the ISCO, in
 fullkerr's parameterisation (Mummery et al. 2024): `mdot` is the true
 accretion rate in 1e18 g/s, `delta_j` the ISCO stress parameter, `fcol` the
 colour correction outside the ISCO, `fcol_isco` its value at the ISCO and `xi`
-its index inside, f_col = fcol_isco (r_isco/r)^xi. No returning radiation.
+its index inside, f_col = fcol_isco (r_isco/r)^xi.
 Derivatives as for `KerrzBBModel`.
 """
 struct KerrzBBPlungingModel{T,C} <: AbstractSpectralModel{T,Additive}
@@ -328,9 +332,10 @@ function KerrzBBPlungingModel(;
     fcol_isco = FitParam(1.7; frozen = true, lower_limit = 1.0, upper_limit = 3.0),
     xi = FitParam(0.0; frozen = true, lower_limit = 0.0, upper_limit = 5.0),
     limb_darkening::Bool = false,
+    returning_radiation::Bool = false,
     options::KerrzBBOptions = KerrzBBOptions(),
 )
-    config = KerrzBBPlungingConfig(limb_darkening, KerrzBBCache(options))
+    config = KerrzBBPlungingConfig(limb_darkening, returning_radiation, KerrzBBCache(options))
     KerrzBBPlungingModel(config, K, a, incl, mass, mdot, distance, fcol, delta_j, fcol_isco, xi)
 end
 
@@ -343,7 +348,9 @@ function _flux(domain, config::KerrzBBPlungingConfig, vals; free = ())
     kerrzbb_flux(domain; a = vals[1], incl = vals[2], mass = vals[3], mdot = vals[4],
                  distance = vals[5], fcol = vals[6], delta_j = vals[7],
                  fcol_isco = vals[8], xi = vals[9], norm = 1.0, plunging = true,
-                 limb_darkening = config.limb_darkening, cache = config.cache, free = free)
+                 limb_darkening = config.limb_darkening,
+                 returning_radiation = config.returning_radiation,
+                 cache = config.cache, free = free)
 end
 
 function SpectralFitting.invoke!(output, domain, model::KerrzBBPlungingModel)

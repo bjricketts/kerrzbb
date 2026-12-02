@@ -536,11 +536,52 @@ test "plunging input validation" {
     p = plungingParams();
     p.eta = 0.1;
     try testing.expectError(spectrum.Error.InvalidParameter, evaluate(testing.allocator, p, .initEmpty(), &test_edges, &flux, null, test_opts));
-    p = plungingParams();
-    p.returning_radiation = true;
-    try testing.expectError(spectrum.Error.InvalidParameter, evaluate(testing.allocator, p, .initEmpty(), &test_edges, &flux, null, test_opts));
     p = baseParams();
     try testing.expectError(Error.FreeParameterNotUsed, evaluate(testing.allocator, p, FreeSet.initOne(.delta_j), &test_edges, &flux, &jac, test_opts));
     var jac2: [8]f64 = undefined;
     try testing.expectError(Error.FreeParameterNotUsed, evaluate(testing.allocator, p, FreeSet.initMany(&.{ .r_in, .xi }), &test_edges, &flux, &jac2, test_opts));
+}
+
+test "plunging Jacobian with returning radiation matches finite differences" {
+    var p = plungingParams();
+    p.returning_radiation = true;
+    const opts: Options = .{ .image = test_opts.image, .returning = .{ .n_radii = 24, .n_psi = 24, .n_chi = 12, .n_inner = 12, .n_psi_inner = 16 } };
+    const free = plunging_parameters;
+    const n_free = free.count();
+    var flux: [4]f64 = undefined;
+    var jac: [4 * 10]f64 = undefined;
+    try evaluate(testing.allocator, p, free, &test_edges, &flux, &jac, opts);
+
+    // Returning radiation can only add flux.
+    var p0 = p;
+    p0.returning_radiation = false;
+    var flux0: [4]f64 = undefined;
+    try evaluate(testing.allocator, p0, .initEmpty(), &test_edges, &flux0, null, opts);
+    for (flux, flux0) |f, f0| try testing.expect(f > f0);
+
+    var it = free.iterator();
+    var k: usize = 0;
+    while (it.next()) |par| : (k += 1) {
+        const rel: f64 = switch (par) {
+            .a, .incl => 3e-4,
+            else => 1e-5,
+        };
+        const h = rel * @max(1.0, @abs(p.get(par)));
+        var pp = p;
+        var pm = p;
+        setParam(&pp, par, p.get(par) + h);
+        setParam(&pm, par, p.get(par) - h);
+        var fp: [4]f64 = undefined;
+        var fm: [4]f64 = undefined;
+        try evaluate(testing.allocator, pp, .initEmpty(), &test_edges, &fp, null, opts);
+        try evaluate(testing.allocator, pm, .initEmpty(), &test_edges, &fm, null, opts);
+        for (0..4) |b| {
+            const fd = (fp[b] - fm[b]) / (2 * h);
+            const tol = 1e-4 * @max(@abs(fd), 1e-2 * flux[b]);
+            testing.expectApproxEqAbs(fd, jac[b * n_free + k], tol) catch |err| {
+                std.debug.print("plunging + rflag: parameter {s}, bin {d}: dual {e} fd {e}\n", .{ @tagName(par), b, jac[b * n_free + k], fd });
+                return err;
+            };
+        }
+    }
 }

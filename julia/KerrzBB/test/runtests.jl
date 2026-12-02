@@ -169,7 +169,9 @@ end
         rtol = 1e-8
         for c in ref.cases
             @testset "$(c.name)" begin
-                model = KerrzBBPlungingModel(; limb_darkening = c.limb_darkening, options = opts)
+                model = KerrzBBPlungingModel(; limb_darkening = c.limb_darkening,
+                                             returning_radiation = c.returning_radiation,
+                                             options = opts)
                 n_bins = length(c.edges) - 1
                 spectrum(p) = begin
                     y = zeros(eltype(p), n_bins, 1)
