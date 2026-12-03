@@ -524,12 +524,11 @@ fn deg(x: f64) f64 {
 
 /// Observed bolometric flux proxy: sum w g^4 ftilde_0(r) (isotropic).
 fn bolometric(comptime T: type, samples: []const Sample(T), a: T, r_in: T) T {
-    const A = T.Algebra;
     var sum: T = .zero;
     for (samples) |smp| {
         if (smp.weight.x == 0) continue;
         const f = disc.fluxNoReturn(T, smp.r, a, r_in, .zero);
-        sum = A.add(sum, A.mult(smp.weight, A.mult(A.powi(smp.g, 4), f)));
+        sum = eval("sum + w * (g^4 * f)", .{ .sum = sum, .w = smp.weight, .g = smp.g, .f = f });
     }
     return sum;
 }
@@ -648,12 +647,10 @@ test "bolometric derivatives match finite differences" {
 /// Plunging-region proxy: sum w g^4 h(r) over samples inside the ISCO, with
 /// a test emissivity h = r^-3 that stays finite down to the horizon.
 fn plungeProxy(comptime T: type, samples: []const Sample(T), r_isco: f64) T {
-    const A = T.Algebra;
     var sum: T = .zero;
     for (samples) |smp| {
         if (smp.weight.x == 0 or smp.r.x >= r_isco) continue;
-        const h = A.div(.one, A.powi(smp.r, 3));
-        sum = A.add(sum, A.mult(smp.weight, A.mult(A.powi(smp.g, 4), h)));
+        sum = eval("sum + w * (g^4 * (1 / r^3))", .{ .sum = sum, .w = smp.weight, .g = smp.g, .r = smp.r });
     }
     return sum;
 }

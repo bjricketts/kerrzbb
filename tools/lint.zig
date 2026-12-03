@@ -23,6 +23,7 @@ pub const Rule = enum {
     carter_name,
     history_comment,
     pub_doc,
+    long_equation,
 
     pub fn name(r: Rule) []const u8 {
         return switch (r) {
@@ -31,6 +32,7 @@ pub const Rule = enum {
             .carter_name => "carter-name",
             .history_comment => "history-comment",
             .pub_doc => "pub-doc",
+            .long_equation => "long-equation",
         };
     }
 
@@ -46,6 +48,8 @@ pub const Rule = enum {
                 "unfinished work",
             .pub_doc => "public declarations have a /// doc comment (re-exports and " ++
                 "init/deinit/lessThan/format are exempt)",
+            .long_equation => std.fmt.comptimePrint("an expression of more than {d} nested `A.op(...)` " ++
+                "calls is written with expr.eval (tests are exempt)", .{max_algebra_calls}),
         };
     }
 
@@ -77,6 +81,10 @@ pub const history_phrases = [_][]const u8{
     "plan.md",      "stage a",     "stage b",   "for now",     "hack",
     "todo",         "fixme",       "xxx",
 };
+
+/// Most `A.op(...)` calls (A = T.Algebra) one expression may nest before
+/// `long-equation` asks for expr.eval.
+pub const max_algebra_calls = 2;
 
 /// Functions whose conventional names say what they do.
 const self_documenting_fns = [_][]const u8{ "init", "deinit", "lessThan", "format" };
@@ -222,12 +230,19 @@ const Linter = struct {
     // ---- code --------------------------------------------------------------
 
     fn scanTokens(l: *Linter) !void {
+        // End of the outermost algebra call being skipped by long-equation.
+        var algebra_end: usize = 0;
         for (l.tags, 0..) |tag, i| {
             const tok: Ast.TokenIndex = @intCast(i);
             switch (tag) {
                 .identifier => {
                     const s = l.text(tok);
-                    if (std.mem.eql(u8, s, "undefined")) {
+                    if (i >= algebra_end and l.isAlgebraCall(i)) {
+                        algebra_end = l.matchingParen(i + 3);
+                        if (!l.inTest(tok) and l.countAlgebraCalls(i, algebra_end) > max_algebra_calls) {
+                            try l.report(l.starts[i], .long_equation, "long T.Algebra expression: write it with expr.eval", "");
+                        }
+                    } else if (std.mem.eql(u8, s, "undefined")) {
                         try l.report(l.starts[i], .no_undefined, "initialise with a value (or use an optional)", "");
                     } else if (std.mem.eql(u8, s, "std") and l.isPath(i, &.{ "std", "debug", "print" }) and !l.inTest(tok)) {
                         try l.report(l.starts[i], .debug_print_outside_test, "std.debug.print outside a test", "");
@@ -238,6 +253,36 @@ const Linter = struct {
                 else => {},
             }
         }
+    }
+
+    /// `A.op(` at token `i`.
+    fn isAlgebraCall(l: *const Linter, i: usize) bool {
+        return l.isIdent(i, "A") and i + 3 < l.tags.len and l.tags[i + 1] == .period and
+            l.tags[i + 2] == .identifier and l.tags[i + 3] == .l_paren;
+    }
+
+    /// Index of the `)` closing the `(` at `open` (or the last token).
+    fn matchingParen(l: *const Linter, open: usize) usize {
+        var depth: usize = 0;
+        for (l.tags[open..], open..) |tag, k| {
+            switch (tag) {
+                .l_paren => depth += 1,
+                .r_paren => {
+                    depth -= 1;
+                    if (depth == 0) return k;
+                },
+                else => {},
+            }
+        }
+        return l.tags.len - 1;
+    }
+
+    fn countAlgebraCalls(l: *const Linter, from: usize, to: usize) usize {
+        var n: usize = 0;
+        for (from..to + 1) |k| {
+            if (l.isAlgebraCall(k)) n += 1;
+        }
+        return n;
     }
 
     /// Whether the tokens from `i` are the identifiers `path` joined by dots.
@@ -468,6 +513,23 @@ test "public declarations need doc comments, re-exports do not" {
         \\pub fn g() void {}
         \\pub fn init() void {}
     , &.{.pub_doc});
+}
+
+test "long T.Algebra expressions, outside tests" {
+    try expectRules(
+        \\fn f(x: T, y: T) T {
+        \\    const a = A.add(x, A.mult(x, y));
+        \\    const b = A.add(A.div(x, y), A.mult(.promote(2), A.sqrt(y)));
+        \\    const c = A.sub(A.add(x, y), A.add(
+        \\        x,
+        \\        y,
+        \\    )).neg();
+        \\    return A.add(a, A.add(b, c));
+        \\}
+        \\test "t" {
+        \\    _ = A.add(x, A.mult(x, A.sqrt(y)));
+        \\}
+    , &.{ .long_equation, .long_equation });
 }
 
 test "lint-allow suppresses one rule on its line or the next" {
