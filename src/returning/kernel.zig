@@ -10,6 +10,7 @@ const parallel = @import("../parallel.zig");
 const trace_guard = @import("../trace_guard.zig");
 const returning = @import("../returning.zig");
 const frames = @import("frames.zig");
+const eval = @import("../expr.zig").eval;
 
 const Options = returning.Options;
 const Error = returning.Error;
@@ -87,7 +88,7 @@ fn makeInnerNodes(comptime T: type, nodes: []T, r_lo: T, r_in: T) void {
     const m = nodes.len;
     for (nodes, 0..) |*r, j| {
         const s = @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(m - 1));
-        r.* = A.mult(r_lo, A.exp(A.mult(span, .promote(s))));
+        r.* = eval("r_lo * exp(span * s)", .{ .r_lo = r_lo, .span = span, .s = s });
     }
     nodes[m - 1] = r_in;
 }
@@ -99,7 +100,7 @@ fn makeNodes(comptime T: type, nodes: []T, r_in: T, r_max: f64) void {
     const n = nodes.len;
     for (nodes, 0..) |*r, j| {
         const s = @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(n - 1));
-        r.* = A.mult(r_in, A.exp(A.mult(span, .promote(s * s))));
+        r.* = eval("r_in * exp(span * (s * s))", .{ .r_in = r_in, .span = span, .s = s });
     }
     nodes[0] = r_in;
 }
@@ -115,7 +116,7 @@ pub fn weights(comptime T: type, nodes: []const T, r: T) Weights(T) {
     const none = std.math.maxInt(usize);
     const n = nodes.len;
     if (r.x >= nodes[n - 1].x) {
-        return .{ .idx = .{ n - 1, none }, .w = .{ A.powi(A.div(nodes[n - 1], r), 3), .zero } };
+        return .{ .idx = .{ n - 1, none }, .w = .{ eval("(r_n / r)^3", .{ .r_n = nodes[n - 1], .r = r }), .zero } };
     }
     // Largest j with nodes[j] <= r.
     var lo: usize = 0;
@@ -124,13 +125,14 @@ pub fn weights(comptime T: type, nodes: []const T, r: T) Weights(T) {
         const mid = (lo + hi) / 2;
         if (nodes[mid].x <= r.x) lo = mid else hi = mid;
     }
-    const l0 = A.log(nodes[lo]);
-    const t = A.div(A.sub(A.log(r), l0), A.sub(A.log(nodes[hi]), l0));
+    // Linear in log r for r^3 F_out, between r_lo and r_hi.
+    const v = .{ .r = r, .r_lo = nodes[lo], .r_hi = nodes[hi], .l0 = A.log(nodes[lo]) };
+    const t = eval("(log(r) - l0) / (log(r_hi) - l0)", v);
     return .{
         .idx = .{ lo, hi },
         .w = .{
-            A.mult(A.sub(.one, t), A.powi(A.div(nodes[lo], r), 3)),
-            A.mult(t, A.powi(A.div(nodes[hi], r), 3)),
+            eval("(1 - t) * (r_lo / r)^3", .{ .t = t, .r_lo = v.r_lo, .r = r }),
+            eval("t * (r_hi / r)^3", .{ .t = t, .r_hi = v.r_hi, .r = r }),
         },
     };
 }
@@ -331,8 +333,8 @@ fn KernelRows(comptime T: type) type {
                             // continuous).
                             const width = A.sub(top, psi_lo);
                             for (c.xp, c.wp) |x, w| {
-                                const psi = A.add(psi_lo, A.mult(width, .promote(0.5 * (x + 1))));
-                                const w_ray = A.mult(A.mult(width, A.sin(psi)), .promote(0.5 * w * c.dchi));
+                                const psi = eval("psi_lo + width * (0.5 * (x + 1))", .{ .psi_lo = psi_lo, .width = width, .x = x });
+                                const w_ray = eval("width * sin(psi) * (0.5 * w * dchi)", .{ .width = width, .psi = psi, .w = w, .dchi = c.dchi });
                                 c.accumulate(i, absorber, r_a, psi, chi, w_ray);
                             }
                         }
@@ -341,17 +343,18 @@ fn KernelRows(comptime T: type) type {
 
                     // psi = psi_in + (pi - psi_in) (e^{kappa t} - 1) / (e^kappa - 1),
                     // clustering nodes on a scale ~0.1 psi_in above the edge.
-                    const width = A.sub(.promote(std.math.pi), edge);
-                    const kappa = A.log(A.add(.one, A.div(width, A.mult(.promote(0.1), edge))));
-                    const denom = A.sub(A.exp(kappa), .one);
+                    const width = eval("pi - edge", .{ .edge = edge });
+                    const kappa = eval("log(1 + width / (0.1 * edge))", .{ .width = width, .edge = edge });
+                    const denom = eval("exp(kappa) - 1", .{ .kappa = kappa });
 
                     for (0..c.opts.n_psi) |ip| {
                         const t = 0.5 * (c.xg[ip] + 1);
-                        const e_kt = A.exp(A.mult(kappa, .promote(t)));
-                        const psi = A.add(edge, A.div(A.mult(width, A.sub(e_kt, .one)), denom));
-                        const dpsi_dt = A.div(A.mult(A.mult(width, kappa), e_kt), denom);
+                        const e_kt = eval("exp(kappa * t)", .{ .kappa = kappa, .t = t });
+                        const v = .{ .edge = edge, .width = width, .kappa = kappa, .e_kt = e_kt, .denom = denom };
+                        const psi = eval("edge + width * (e_kt - 1) / denom", v);
+                        const dpsi_dt = eval("width * kappa * e_kt / denom", v);
                         // d Omega = sin(psi) d psi d chi
-                        const w_ray = A.mult(A.mult(dpsi_dt, A.sin(psi)), .promote(0.5 * c.wg[ip] * c.dchi));
+                        const w_ray = eval("dpsi_dt * sin(psi) * (0.5 * w * dchi)", .{ .dpsi_dt = dpsi_dt, .psi = psi, .w = c.wg[ip], .dchi = c.dchi });
                         c.accumulate(i, absorber, r_a, psi, chi, w_ray);
                     }
                 }
@@ -378,11 +381,12 @@ fn KernelRows(comptime T: type) type {
             const view = c.emitterView(absorber, ray, inside);
             if (!(view.g_hat.x > 0)) return;
 
-            var coeff = A.mult(A.div(w_ray, .promote(std.math.pi)), A.mult(A.powi(view.g_hat, 4), ray.nz));
-            if (view.cos_e) |cos_e| coeff = A.mult(coeff, A.add(.promote(0.5), A.mult(.promote(0.75), cos_e)));
+            // w_ray g^4 n_z / pi, with the limb-darkening law (1/2 + 3/4 cos theta_e).
+            var coeff = eval("w_ray / pi * (g_hat^4 * nz)", .{ .w_ray = w_ray, .g_hat = view.g_hat, .nz = ray.nz });
+            if (view.cos_e) |cos_e| coeff = eval("coeff * (0.5 + 0.75 * cos_e)", .{ .coeff = coeff, .cos_e = cos_e });
             // Stress only for absorbers on the disc (circular orbits outside r_in).
             const coeff_s: ?T = if (i < n) switch (absorber) {
-                .circular => |loc| A.mult(coeff, A.mult(loc.b, ray.nphi)),
+                .circular => |loc| eval("coeff * (b * nphi)", .{ .coeff = coeff, .b = loc.b, .nphi = ray.nphi }),
                 .plunging => unreachable,
             } else null;
 
@@ -420,11 +424,14 @@ fn KernelRows(comptime T: type) type {
                     .circular => |loc| loc.redshiftFactor(lambda),
                     .plunging => ray.E,
                 };
-                const cos_e: ?T = if (c.limb_darkening) A.div(
-                    A.mult(A.sqrt(carter), src.orb.energyFactor()),
-                    A.mult(r_e, A.abs(A.sub(.one, A.mult(src.orb.omega, lambda)))),
-                ) else null;
-                return .{ .g_hat = A.div(src.redshiftFactor(lambda), e_abs), .cos_e = cos_e };
+                const cos_e: ?T = if (c.limb_darkening) eval("sqrt(carter) * ef / (r_e * abs(1 - omega * lambda))", .{
+                    .carter = carter,
+                    .ef = src.orb.energyFactor(),
+                    .r_e = r_e,
+                    .omega = src.orb.omega,
+                    .lambda = lambda,
+                }) else null;
+                return .{ .g_hat = eval("g_e / g_a", .{ .g_e = src.redshiftFactor(lambda), .g_a = e_abs }), .cos_e = cos_e };
             }
             // Plunging emitter (u^r != 0):
             //     E_local(emitter) = E (u^t - lambda u^phi - (p_r / E) u^r),
@@ -434,12 +441,12 @@ fn KernelRows(comptime T: type) type {
             const sign_e: f64 = if (ray.E.x < 0) -1 else 1;
             const u_e = kerrz.orbits.plungingFourVelocity(T, c.metric, r_e);
             const eps_e = localEnergy(T, c.a, r_e, lambda, carter, ray.kr_sign_e * sign_e, u_e);
-            const e_local = A.mult(ray.E, eps_e);
+            const e_local = eval("E * eps_e", .{ .E = ray.E, .eps_e = eps_e });
             const cos_e: ?T = if (c.limb_darkening)
-                A.div(A.mult(A.abs(ray.E), A.sqrt(carter)), A.mult(r_e, e_local))
+                eval("abs(E) * sqrt(carter) / (r_e * e_local)", .{ .E = ray.E, .carter = carter, .r_e = r_e, .e_local = e_local })
             else
                 null;
-            return .{ .g_hat = A.div(.one, e_local), .cos_e = cos_e };
+            return .{ .g_hat = eval("1 / e_local", .{ .e_local = e_local }), .cos_e = cos_e };
         }
     };
 }

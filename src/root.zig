@@ -20,6 +20,7 @@
 //! Modules, from the bottom up
 //! ---------------------------
 //!
+//! - expr: infix arithmetic on dual numbers, parsed at compile time.
 //! - constants: physical constants and the spectral normalisation.
 //! - disc: circular orbits, the ISCO, and the intrinsic flux of a thin disc
 //!   with a torque at its inner edge (Page-Thorne).
@@ -40,10 +41,11 @@
 //!   cgs appears only where a quantity says so.
 //! - Generic code: nearly everything is written `fn X(comptime T: type)` for
 //!   a kerrz dual-number type T, so one code path gives values (T with no
-//!   slots) or values with exact derivatives. Arithmetic on T goes through
-//!   `T.Algebra` (`A.add`, `A.mult`, ...), since Zig has no operator
-//!   overloading; hard-to-read stretches carry the equation they implement in
-//!   a comment above them.
+//!   slots) or values with exact derivatives. Zig has no operator
+//!   overloading, so arithmetic on T goes through `T.Algebra` (`A.add`,
+//!   `A.mult`, ...). Equations are written as strings for `expr.eval`,
+//!   e.g. `eval("(1 + eta) * mdot", .{ .eta = eta, .mdot = mdot })`, which
+//!   compiles to the same `T.Algebra` calls; single operations stay as calls.
 //! - Radii: `r_in` is the disc's inner edge, `r_isco` the innermost stable
 //!   circular orbit (they coincide unless the user sets r_in, and always in
 //!   plunging mode). Comments quoting Mummery et al. write r_I for r_isco.
@@ -59,6 +61,7 @@
 /// Re-export of the kerrz dependency (dual numbers, metric, geodesics).
 pub const kerrz = @import("kerrz");
 pub const constants = @import("constants.zig");
+pub const expr = @import("expr.zig");
 pub const disc = @import("disc.zig");
 pub const quadrature = @import("quadrature.zig");
 pub const parallel = @import("parallel.zig");

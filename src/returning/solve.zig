@@ -4,6 +4,7 @@
 const std = @import("std");
 const kerrz = @import("kerrz");
 const disc = @import("../disc.zig");
+const eval = @import("../expr.zig").eval;
 const plunge = @import("../plunge.zig");
 const returning = @import("../returning.zig");
 const frames = @import("frames.zig");
@@ -72,10 +73,11 @@ pub fn Profile(comptime T: type) type {
             if (r.x < self.r_in.x) return self.interpolateInner(self.inner_f_out, r);
             const last = self.nodes.len - 1;
             if (r.x <= self.nodes[last].x) return self.interpolate(self.f_out, r);
-            return A.add(
-                disc.fluxNoReturn(T, r, self.a, self.r_in, self.eta),
-                A.add(self.returningIn(r), self.stressFlux(r)),
-            );
+            return eval("f_0 + (f_in + f_s)", .{
+                .f_0 = disc.fluxNoReturn(T, r, self.a, self.r_in, self.eta),
+                .f_in = self.returningIn(r),
+                .f_s = self.stressFlux(r),
+            });
         }
 
         /// ftilde_in(r), including the plunging region.
@@ -105,8 +107,13 @@ pub fn Profile(comptime T: type) type {
             // Linear in r between nodes.
             var lo: usize = 0;
             while (lo + 1 < self.nodes.len - 1 and self.nodes[lo + 1].x <= r.x) lo += 1;
-            const t = A.div(A.sub(r, self.nodes[lo]), A.sub(self.nodes[lo + 1], self.nodes[lo]));
-            return A.add(self.stress_integral[lo], A.mult(t, A.sub(self.stress_integral[lo + 1], self.stress_integral[lo])));
+            return eval("i_0 + (r - r_0) / (r_1 - r_0) * (i_1 - i_0)", .{
+                .r = r,
+                .r_0 = self.nodes[lo],
+                .r_1 = self.nodes[lo + 1],
+                .i_0 = self.stress_integral[lo],
+                .i_1 = self.stress_integral[lo + 1],
+            });
         }
     };
 }
@@ -150,10 +157,15 @@ pub fn solve(
         const p = locs[i].stressPrefactor();
         for (0..i) |j| {
             // Trapezoid on [r_j, r_{j+1}] contributes half the width to both ends.
-            const half = A.mult(.promote(0.5), A.sub(nodes[j + 1], nodes[j]));
+            const half = eval("0.5 * (r_1 - r_0)", .{ .r_0 = nodes[j], .r_1 = nodes[j + 1] });
             inline for (.{ j, j + 1 }) |k| {
-                const g = A.mult(A.mult(half, locs[k].orb.energyFactor()), nodes[k]);
-                d[i * n + k] = A.add(d[i * n + k], A.mult(p, g));
+                d[i * n + k] = eval("d + p * (half * ef * r)", .{
+                    .d = d[i * n + k],
+                    .p = p,
+                    .half = half,
+                    .ef = locs[k].orb.energyFactor(),
+                    .r = nodes[k],
+                });
             }
         }
     }
@@ -205,10 +217,16 @@ pub fn solve(
     errdefer allocator.free(integral);
     integral[0] = .zero;
     for (1..n) |i| {
-        const half = A.mult(.promote(0.5), A.sub(nodes[i], nodes[i - 1]));
-        const g0 = A.mult(A.mult(locs[i - 1].orb.energyFactor(), nodes[i - 1]), stress[i - 1]);
-        const g1 = A.mult(A.mult(locs[i].orb.energyFactor(), nodes[i]), stress[i]);
-        integral[i] = A.add(integral[i - 1], A.mult(half, A.add(g0, g1)));
+        // Trapezoid in r of (E - Omega L) r S.
+        integral[i] = eval("prev + 0.5 * (r_1 - r_0) * (ef_0 * r_0 * s_0 + ef_1 * r_1 * s_1)", .{
+            .prev = integral[i - 1],
+            .r_0 = nodes[i - 1],
+            .r_1 = nodes[i],
+            .ef_0 = locs[i - 1].orb.energyFactor(),
+            .ef_1 = locs[i].orb.energyFactor(),
+            .s_0 = stress[i - 1],
+            .s_1 = stress[i],
+        });
     }
 
     const nodes_copy = try allocator.dupe(T, nodes);

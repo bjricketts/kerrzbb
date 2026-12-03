@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const kerrz = @import("kerrz");
+const eval = @import("expr.zig").eval;
 
 /// Circular equatorial (Keplerian) orbit quantities at radius `r`
 /// (Bardeen, Press & Teukolsky 1972; Page & Thorne 1974), with x = sqrt(r):
@@ -30,45 +31,26 @@ pub fn Orbit(comptime T: type) type {
         pub fn init(r: T, a: T) Self {
             const sr = A.sqrt(r);
             const r32 = A.mult(r, sr);
-            const r34 = A.sqrt(r32);
-            const denom = A.mult(
-                r34,
-                A.sqrt(A.add(
-                    A.sub(r32, A.mult(.promote(3), sr)),
-                    A.mult(.promote(2), a),
-                )),
-            );
-            const energy = A.div(
-                A.add(A.sub(r32, A.mult(.promote(2), sr)), a),
-                denom,
-            );
-            const ang_mom = A.div(
-                A.add(
-                    A.sub(A.powi(r, 2), A.mult(A.mult(.promote(2), a), sr)),
-                    A.powi(a, 2),
-                ),
-                denom,
-            );
+            const v = .{ .r = r, .a = a, .sr = sr, .r32 = r32 };
+            const denom = eval("sqrt(r32) * sqrt(r32 - 3 * sr + 2 * a)", v);
             return .{
                 .r = r,
                 .a = a,
-                .omega = A.div(.one, A.add(r32, a)),
-                .energy = energy,
-                .ang_mom = ang_mom,
+                .omega = eval("1 / (r32 + a)", v),
+                .energy = eval("(r32 - 2 * sr + a) / d", .{ .r32 = r32, .sr = sr, .a = a, .d = denom }),
+                .ang_mom = eval("(r^2 - 2 * a * sr + a^2) / d", .{ .r = r, .sr = sr, .a = a, .d = denom }),
             };
         }
 
         /// dOmega/dr.
         pub fn dOmegaDr(self: Self) T {
-            const sr = A.sqrt(self.r);
-            const denom = A.add(A.mult(self.r, sr), self.a);
-            return A.div(A.mult(.promote(-1.5), sr), A.powi(denom, 2));
+            return eval("-1.5 * sr / (r * sr + a)^2", .{ .sr = A.sqrt(self.r), .r = self.r, .a = self.a });
         }
 
         /// E - Omega L (= chi / Gamma), the factor relating the photon energy
         /// at infinity to the energy in the disc frame (eq. C21).
         pub fn energyFactor(self: Self) T {
-            return A.sub(self.energy, A.mult(self.omega, self.ang_mom));
+            return eval("s.energy - s.omega * s.ang_mom", .{ .s = self });
         }
     };
 }
@@ -80,34 +62,27 @@ pub fn Orbit(comptime T: type) type {
 /// smooth through a = 0. Differentiating kerrz's closed form directly gives
 /// d r_ms / da = 0 at a = 0 because of the sign(a) sqrt(...) branch.
 pub fn iscoRadius(comptime T: type, a: T) T {
-    const A = T.Algebra;
     const r0 = kerrz.KerrMetric(D0).init(.one, .promote(a.x)).isco.x;
     const r: T = .promote(r0);
-    const sr = A.sqrt(r);
-    const F = A.sub(
-        A.add(A.sub(A.powi(r, 2), A.mult(.promote(6), r)), A.mult(A.mult(.promote(8), a), sr)),
-        A.mult(.promote(3), A.powi(a, 2)),
-    );
+    const F = eval("r^2 - 6 * r + 8 * a * sqrt(r) - 3 * a^2", .{ .r = r, .a = a });
     const dF_dr = 2 * r0 - 6 + 4 * a.x / @sqrt(r0);
-    return A.sub(r, A.div(F, .promote(dF_dr)));
+    return eval("r - F / dF_dr", .{ .r = r, .F = F, .dF_dr = dF_dr });
 }
 
 /// Roots x_i of x^3 - 3x + 2a = 0 and the coefficients
 /// 3 (x_i - a)^2 / (2 x_i (x_i - x_j)(x_i - x_k)) of the log(x - x_i) terms in
 /// Page & Thorne (1974) eq. (15n).
 fn PageThorneRoots(comptime T: type) type {
-    const A = T.Algebra;
     return struct {
         roots: [3]T,
         coeffs: [3]T,
 
         fn init(a: T) @This() {
-            const psi = A.div(A.acos(a), .promote(3));
-            const third = std.math.pi / 3.0;
+            const v = .{ .psi = eval("acos(a) / 3", .{ .a = a }), .third = std.math.pi / 3.0 };
             const roots = [3]T{
-                A.mult(.promote(2), A.cos(A.sub(psi, .promote(third)))),
-                A.mult(.promote(2), A.cos(A.add(psi, .promote(third)))),
-                A.mult(.promote(-2), A.cos(psi)),
+                eval("2 * cos(psi - third)", v),
+                eval("2 * cos(psi + third)", v),
+                eval("-2 * cos(psi)", v),
             };
             var coeffs: [3]T = @splat(.zero);
             inline for (0..3) |i| {
@@ -116,11 +91,7 @@ fn PageThorneRoots(comptime T: type) type {
                 const xk = roots[(i + 2) % 3];
                 // (x_i - a)^2 / x_i rewritten with x_i^3 - 3 x_i + 2a = 0 as
                 // x_i (x_i^2 - 1)^2 / 4, which is regular at a = 0 (x_i = 0).
-                const numer = A.mult(
-                    .promote(0.75),
-                    A.mult(xi, A.powi(A.sub(A.powi(xi, 2), .one), 2)),
-                );
-                coeffs[i] = A.div(numer, A.mult(A.sub(xi, xj), A.sub(xi, xk)));
+                coeffs[i] = eval("0.75 * (xi * (xi^2 - 1)^2) / ((xi - xj) * (xi - xk))", .{ .xi = xi, .xj = xj, .xk = xk });
             }
             return .{ .roots = roots, .coeffs = coeffs };
         }
@@ -138,21 +109,11 @@ pub fn pageThorneF(comptime T: type, r: T, a: T, r_in: T) T {
     const x0 = A.sqrt(r_in);
     const pt = PageThorneRoots(T).init(a);
 
-    var bracket = A.sub(
-        A.sub(x, x0),
-        A.mult(A.mult(.promote(1.5), a), A.log(A.div(x, x0))),
-    );
-    inline for (0..3) |i| {
-        const log_term = A.log(A.div(A.sub(x, pt.roots[i]), A.sub(x0, pt.roots[i])));
-        bracket = A.sub(bracket, A.mult(pt.coeffs[i], log_term));
+    var bracket = eval("x - x0 - 1.5 * a * log(x / x0)", .{ .x = x, .x0 = x0, .a = a });
+    inline for (pt.roots, pt.coeffs) |x_i, c_i| {
+        bracket = eval("bracket - c_i * log((x - x_i) / (x0 - x_i))", .{ .bracket = bracket, .c_i = c_i, .x = x, .x0 = x0, .x_i = x_i });
     }
-
-    const x2 = A.powi(x, 2);
-    const cubic = A.add(
-        A.sub(A.powi(x, 3), A.mult(.promote(3), x)),
-        A.mult(.promote(2), a),
-    );
-    return A.div(A.mult(.promote(1.5), bracket), A.mult(x2, cubic));
+    return eval("1.5 * bracket / (x^2 * (x^3 - 3 * x + 2 * a))", .{ .bracket = bracket, .x = x, .a = a });
 }
 
 /// Dimensionless emitted flux ftilde_0(r) = 8 pi F0 / (3 Mdot_eff) of eq. (13),
@@ -166,26 +127,20 @@ pub fn pageThorneF(comptime T: type, r: T, a: T, r_in: T) T {
 /// where f is `pageThorneF` (the zero-torque disc) and T(r) carries the work
 /// done by the torque at the inner edge.
 pub fn fluxNoReturn(comptime T: type, r: T, a: T, r_in: T, eta: T) T {
-    const A = T.Algebra;
     const orb = Orbit(T).init(r, a);
     const f = pageThorneF(T, r, a, r_in);
-    const accretion = A.div(f, r);
 
     // T(r): the torque term.
     const orb_in = Orbit(T).init(r_in, a);
-    const eps_in = A.sub(.one, orb_in.energy);
-    const torque = A.div(
-        A.mult(
-            A.div(A.mult(eps_in, orb_in.energyFactor()), orb_in.omega),
-            orb.dOmegaDr().neg(),
-        ),
-        A.mult(r, A.powi(orb.energyFactor(), 2)),
-    );
+    const torque = eval("(1 - in.energy) * ef_in / in.omega * -dodr / (r * ef^2)", .{
+        .in = orb_in,
+        .ef_in = orb_in.energyFactor(),
+        .dodr = orb.dOmegaDr(),
+        .r = r,
+        .ef = orb.energyFactor(),
+    });
 
-    return A.div(
-        A.mult(.promote(2.0 / 3.0), A.add(accretion, A.mult(eta, torque))),
-        A.add(.one, eta),
-    );
+    return eval("2.0 / 3.0 * (f / r + eta * torque) / (1 + eta)", .{ .f = f, .r = r, .eta = eta, .torque = torque });
 }
 
 /// Torque parameter eta (eq. 2) equivalent to the ISCO stress parameter
@@ -209,16 +164,17 @@ pub fn etaFromDeltaJ(comptime T: type, a: T, delta_j: T) T {
     const r_isco = iscoRadius(T, a);
     const x = A.sqrt(r_isco);
     const pt = PageThorneRoots(T).init(a);
-    var j0_x = A.sub(x, A.mult(A.mult(.promote(1.5), a), A.log(x)));
-    inline for (0..3) |i| {
-        j0_x = A.sub(j0_x, A.mult(pt.coeffs[i], A.log(A.sub(x, pt.roots[i]))));
+    var j0_x = eval("x - 1.5 * a * log(x)", .{ .x = x, .a = a });
+    inline for (pt.roots, pt.coeffs) |x_i, c_i| {
+        j0_x = eval("j0_x - c_i * log(x - x_i)", .{ .j0_x = j0_x, .c_i = c_i, .x = x, .x_i = x_i });
     }
     const orb = Orbit(T).init(r_isco, a);
-    const eps = A.sub(.one, orb.energy);
-    return A.div(
-        A.mult(A.mult(delta_j, j0_x), orb.omega),
-        A.mult(eps, orb.energyFactor()),
-    );
+    return eval("delta_j * j0_x * orb.omega / ((1 - orb.energy) * ef)", .{
+        .delta_j = delta_j,
+        .j0_x = j0_x,
+        .orb = orb,
+        .ef = orb.energyFactor(),
+    });
 }
 
 // ---------------------------------------------------------------------------

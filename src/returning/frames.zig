@@ -8,6 +8,26 @@
 const std = @import("std");
 const kerrz = @import("kerrz");
 const disc = @import("../disc.zig");
+const eval = @import("../expr.zig").eval;
+
+/// Equatorial Kerr metric functions: r^2, Delta = r^2 - 2r + a^2 and
+/// A = (r^2 + a^2)^2 - a^2 Delta = r^4 + a^2 r (r + 2).
+fn Equatorial(comptime T: type) type {
+    return struct {
+        r2: T,
+        delta: T,
+        big_a: T,
+
+        fn init(r: T, a: T) @This() {
+            const r2 = T.Algebra.powi(r, 2);
+            return .{
+                .r2 = r2,
+                .delta = eval("r2 - 2 * r + a^2", .{ .r2 = r2, .r = r, .a = a }),
+                .big_a = eval("r2^2 + a^2 * (r * (r + 2))", .{ .r2 = r2, .r = r, .a = a }),
+            };
+        }
+    };
+}
 
 /// Frame of gas on the circular orbit at r (Li et al. 2005, Appendix C).
 /// At the equator, with Delta = r^2 - 2r + a^2,
@@ -17,7 +37,6 @@ const disc = @import("../disc.zig");
 ///     gamma = chi / (E - Omega L)           (Lorentz factor relative to the LNRF),
 ///     b = gamma sqrt(A) / r,    v = L / b   (eqs. C14, D9).
 pub fn CircularFrame(comptime T: type) type {
-    const A = T.Algebra;
     return struct {
         const Self = @This();
         orb: disc.Orbit(T),
@@ -31,23 +50,20 @@ pub fn CircularFrame(comptime T: type) type {
 
         pub fn init(r: T, a: T) Self {
             const orb = disc.Orbit(T).init(r, a);
-            const r2 = A.powi(r, 2);
-            const delta = A.add(A.sub(r2, A.mult(.promote(2), r)), A.powi(a, 2));
-            const big_a = A.add(A.powi(r2, 2), A.mult(A.powi(a, 2), A.mult(r, A.add(r, .promote(2)))));
-            const chi = A.sqrt(A.div(A.mult(r2, delta), big_a));
-            const gamma = A.div(chi, orb.energyFactor());
-            const b = A.mult(gamma, A.div(A.sqrt(big_a), r));
-            return .{ .orb = orb, .b = b, .gamma = gamma, .v = A.div(orb.ang_mom, b) };
+            const m = Equatorial(T).init(r, a);
+            const gamma = eval("sqrt(m.r2 * m.delta / m.big_a) / ef", .{ .m = m, .ef = orb.energyFactor() });
+            const b = eval("gamma * (sqrt(m.big_a) / r)", .{ .gamma = gamma, .m = m, .r = r });
+            return .{ .orb = orb, .b = b, .gamma = gamma, .v = eval("orb.ang_mom / b", .{ .orb = orb, .b = b }) };
         }
 
         /// E_inf / E_local for a photon of reduced angular momentum lambda.
         pub fn redshiftFactor(self: Self, lambda: T) T {
-            return A.div(self.orb.energyFactor(), A.sub(.one, A.mult(self.orb.omega, lambda)));
+            return eval("ef / (1 - omega * lambda)", .{ .ef = self.orb.energyFactor(), .omega = self.orb.omega, .lambda = lambda });
         }
 
         /// The prefactor of eq. (D12): F_S(r) = prefactor(r) * integral.
         pub fn stressPrefactor(self: Self) T {
-            return A.div(self.orb.dOmegaDr(), A.mult(self.orb.r, A.powi(self.orb.energyFactor(), 2)));
+            return eval("dodr / (r * ef^2)", .{ .dodr = self.orb.dOmegaDr(), .r = self.orb.r, .ef = self.orb.energyFactor() });
         }
     };
 }
@@ -58,7 +74,6 @@ pub fn CircularFrame(comptime T: type) type {
 ///     omega = 2 a r / A              (frame dragging),
 ///     sqrt(g_phph) = sqrt(A) / r,    sqrt(g_rr) = r / sqrt(Delta).
 pub fn Lnrf(comptime T: type) type {
-    const A = T.Algebra;
     return struct {
         alpha: T,
         omega: T,
@@ -66,14 +81,12 @@ pub fn Lnrf(comptime T: type) type {
         sqrt_grr: T,
 
         pub fn init(r: T, a: T) @This() {
-            const r2 = A.powi(r, 2);
-            const delta = A.add(A.sub(r2, A.mult(.promote(2), r)), A.powi(a, 2));
-            const big_a = A.add(A.powi(r2, 2), A.mult(A.powi(a, 2), A.mult(r, A.add(r, .promote(2)))));
+            const v = .{ .m = Equatorial(T).init(r, a), .r = r, .a = a };
             return .{
-                .alpha = A.sqrt(A.div(A.mult(r2, delta), big_a)),
-                .omega = A.div(A.mult(A.mult(.promote(2), a), r), big_a),
-                .sqrt_gphph = A.div(A.sqrt(big_a), r),
-                .sqrt_grr = A.div(r, A.sqrt(delta)),
+                .alpha = eval("sqrt(m.r2 * m.delta / m.big_a)", v),
+                .omega = eval("2 * a * r / m.big_a", v),
+                .sqrt_gphph = eval("sqrt(m.big_a) / r", v),
+                .sqrt_grr = eval("r / sqrt(m.delta)", v),
             };
         }
     };
@@ -91,7 +104,6 @@ pub fn Lnrf(comptime T: type) type {
 ///
 /// and back with beta -> -beta.
 pub fn GasFrame(comptime T: type) type {
-    const A = T.Algebra;
     return struct {
         const Self = @This();
         lnrf: Lnrf(T),
@@ -106,16 +118,17 @@ pub fn GasFrame(comptime T: type) type {
 
         pub fn init(r: T, a: T, u: kerrz.FourVector(T)) Self {
             const l = Lnrf(T).init(r, a);
-            const gamma = A.mult(l.alpha, u.t);
+            const gamma = eval("l.alpha * u.t", .{ .l = l, .u = u });
+            const v = .{ .l = l, .u = u, .gamma = gamma };
             const beta = [2]T{
-                A.div(A.mult(l.sqrt_grr, u.r), gamma),
-                A.div(A.mult(l.sqrt_gphph, A.sub(u.ph, A.mult(l.omega, u.t))), gamma),
+                eval("l.sqrt_grr * u.r / gamma", v),
+                eval("l.sqrt_gphph * (u.ph - l.omega * u.t) / gamma", v),
             };
-            const boost_k = A.div(A.powi(gamma, 2), A.add(gamma, .one));
+            const boost_k = eval("gamma^2 / (gamma + 1)", v);
             // A photon arriving from the black hole moves radially outward
             // in the LNRF; its source direction in the comoving frame:
             const k = toComoving(gamma, beta, boost_k, .one, .{ .one, .zero });
-            const e1 = [2]T{ A.div(k.v[0], k.t).neg(), A.div(k.v[1], k.t).neg() };
+            const e1 = [2]T{ eval("-(k.v[0] / k.t)", .{ .k = k }), eval("-(k.v[1] / k.t)", .{ .k = k }) };
             return .{
                 .lnrf = l,
                 .gamma = gamma,
@@ -131,21 +144,23 @@ pub fn GasFrame(comptime T: type) type {
         /// LNRF -> comoving components of a four-vector (in-plane part; the
         /// theta component is unchanged).
         fn toComoving(gamma: T, beta: [2]T, boost_k: T, kt: T, kv: [2]T) Vec {
-            const bk = A.add(A.mult(beta[0], kv[0]), A.mult(beta[1], kv[1]));
-            const c = A.sub(A.mult(boost_k, bk), A.mult(gamma, kt));
+            const bk = eval("beta[0] * kv[0] + beta[1] * kv[1]", .{ .beta = beta, .kv = kv });
+            const c = eval("boost_k * bk - gamma * kt", .{ .boost_k = boost_k, .bk = bk, .gamma = gamma, .kt = kt });
+            const v = .{ .beta = beta, .kv = kv, .c = c };
             return .{
-                .t = A.mult(gamma, A.sub(kt, bk)),
-                .v = .{ A.add(kv[0], A.mult(c, beta[0])), A.add(kv[1], A.mult(c, beta[1])) },
+                .t = eval("gamma * (kt - bk)", .{ .gamma = gamma, .kt = kt, .bk = bk }),
+                .v = .{ eval("kv[0] + c * beta[0]", v), eval("kv[1] + c * beta[1]", v) },
             };
         }
 
         /// Comoving -> LNRF.
         fn toLnrf(self: Self, kt: T, kv: [2]T) Vec {
-            const bk = A.add(A.mult(self.beta[0], kv[0]), A.mult(self.beta[1], kv[1]));
-            const c = A.add(A.mult(self.boost_k, bk), A.mult(self.gamma, kt));
+            const bk = eval("f.beta[0] * kv[0] + f.beta[1] * kv[1]", .{ .f = self, .kv = kv });
+            const c = eval("f.boost_k * bk + f.gamma * kt", .{ .f = self, .bk = bk, .kt = kt });
+            const v = .{ .f = self, .kv = kv, .c = c };
             return .{
-                .t = A.mult(self.gamma, A.add(kt, bk)),
-                .v = .{ A.add(kv[0], A.mult(c, self.beta[0])), A.add(kv[1], A.mult(c, self.beta[1])) },
+                .t = eval("f.gamma * (kt + bk)", .{ .f = self, .kt = kt, .bk = bk }),
+                .v = .{ eval("kv[0] + c * f.beta[0]", v), eval("kv[1] + c * f.beta[1]", v) },
             };
         }
     };
@@ -191,17 +206,18 @@ pub fn Absorber(comptime T: type) type {
                 .circular => |loc| {
                     // Orthonormal basis around the (aberrated) black hole direction,
                     // in (e_r, e_phi, e_z) components.
-                    const e1 = [2]T{ A.div(.one, loc.gamma).neg(), loc.v };
-                    const e2 = [2]T{ loc.v, A.div(.one, loc.gamma) };
-                    const nr = A.add(A.mult(c_psi, e1[0]), A.mult(s_cchi, e2[0]));
-                    const nphi = A.add(A.mult(c_psi, e1[1]), A.mult(s_cchi, e2[1]));
+                    //     e1 = (-1/gamma, v),   e2 = (v, 1/gamma),   n = cos psi e1 + sin psi cos chi e2.
+                    const v = .{ .c_psi = c_psi, .s_cchi = s_cchi, .gamma = loc.gamma, .v = loc.v };
+                    const nr = eval("c_psi * -(1 / gamma) + s_cchi * v", v);
+                    const nphi = eval("c_psi * v + s_cchi * (1 / gamma)", v);
 
                     // Constants of the arriving photon (direction -n) per unit local
                     // energy (eqs. C14, C15, C17):
                     //     E = E_orb - b Omega n_phi,   L = L_orb - b n_phi,   Q = r^2 n_z^2.
-                    const E = A.sub(loc.orb.energy, A.mult(A.mult(loc.b, loc.orb.omega), nphi));
-                    const L = A.sub(loc.orb.ang_mom, A.mult(loc.b, nphi));
-                    const Q = A.mult(A.powi(r_a, 2), A.powi(nz, 2));
+                    const c = .{ .loc = loc, .nphi = nphi, .r_a = r_a, .nz = nz };
+                    const E = eval("loc.orb.energy - loc.b * loc.orb.omega * nphi", c);
+                    const L = eval("loc.orb.ang_mom - loc.b * nphi", c);
+                    const Q = eval("r_a^2 * nz^2", c);
 
                     // Follow the path back: upward (theta decreasing) and along n_r.
                     var geod = kerrz.NullGeodesic(T).fromConstantsOfMotion(x, E, L, Q);
@@ -211,15 +227,16 @@ pub fn Absorber(comptime T: type) type {
                 },
                 .plunging => |p| {
                     const f = p.frame;
-                    const nr = A.add(A.mult(c_psi, f.e1[0]), A.mult(s_cchi, f.e2[0]));
-                    const nphi = A.add(A.mult(c_psi, f.e1[1]), A.mult(s_cchi, f.e2[1]));
+                    const v = .{ .c_psi = c_psi, .s_cchi = s_cchi, .f = f };
+                    const nr = eval("c_psi * f.e1[0] + s_cchi * f.e2[0]", v);
+                    const nphi = eval("c_psi * f.e1[1] + s_cchi * f.e2[1]", v);
                     // Arriving photon k' = (1, -n) in the comoving frame, in
                     // the LNRF, then its constants:
                     //     L = sqrt(g_phph) k^phi,   E = alpha k^t + omega L,   Q = r^2 n_z^2.
                     const k = f.toLnrf(.one, .{ nr.neg(), nphi.neg() });
-                    const L = A.mult(f.lnrf.sqrt_gphph, k.v[1]);
-                    const E = A.add(A.mult(f.lnrf.alpha, k.t), A.mult(f.lnrf.omega, L));
-                    const Q = A.mult(A.powi(r_a, 2), A.powi(nz, 2));
+                    const L = eval("f.lnrf.sqrt_gphph * k.v[1]", .{ .f = f, .k = k });
+                    const E = eval("f.lnrf.alpha * k.t + f.lnrf.omega * L", .{ .f = f, .k = k, .L = L });
+                    const Q = eval("r_a^2 * nz^2", .{ .r_a = r_a, .nz = nz });
                     var geod = kerrz.NullGeodesic(T).fromConstantsOfMotion(x, E, L, Q);
                     geod.theta_sign = -1;
                     // Back along the path: against the photon's LNRF radial motion.
@@ -243,16 +260,11 @@ pub fn Absorber(comptime T: type) type {
 /// which is negative for photons with negative energy at infinity (possible
 /// inside the ergosphere).
 pub fn localEnergy(comptime T: type, a: T, r: T, lambda: T, carter: T, s: f64, u: kerrz.FourVector(T)) T {
-    const A = T.Algebra;
-    const r2 = A.powi(r, 2);
-    const a2 = A.powi(a, 2);
-    const delta = A.add(A.sub(r2, A.mult(.promote(2), r)), a2);
-    const big_r = A.sub(
-        A.powi(A.sub(A.add(r2, a2), A.mult(a, lambda)), 2),
-        A.mult(delta, A.add(carter, A.powi(A.sub(lambda, a), 2))),
-    );
-    const k_r = A.mult(.promote(s), A.div(A.sqrt(A.abs(big_r)), delta));
-    return A.sub(A.sub(u.t, A.mult(lambda, u.ph)), A.mult(k_r, u.r));
+    const m = Equatorial(T).init(r, a);
+    const v = .{ .r2 = m.r2, .delta = m.delta, .a = a, .lambda = lambda, .carter = carter, .s = s, .u = u };
+    const big_r = eval("(r2 + a^2 - a * lambda)^2 - delta * (carter + (lambda - a)^2)", v);
+    const k_r = eval("s * (sqrt(abs(big_r)) / delta)", .{ .s = s, .big_r = big_r, .delta = m.delta });
+    return eval("u.t - lambda * u.ph - k_r * u.r", .{ .u = u, .lambda = lambda, .k_r = k_r });
 }
 
 // ---------------------------------------------------------------------------

@@ -42,6 +42,7 @@ const std = @import("std");
 const kerrz = @import("kerrz");
 const disc = @import("disc.zig");
 const constants = @import("constants.zig");
+const eval = @import("expr.zig").eval;
 
 pub fn Parameters(comptime T: type) type {
     return struct {
@@ -134,11 +135,8 @@ pub fn Disc(comptime T: type) type {
             const eta = disc.etaFromDeltaJ(T, a, p.delta_j);
             const r_g = A.mult(mass, .promote(constants.r_g_sun));
             const mdot_cgs = A.mult(mdot, .promote(1e18));
-            const mdot_eff = A.mult(A.add(.one, eta), mdot_cgs);
-            const flux_scale = A.div(
-                A.mult(.promote(3 * c_light * c_light), mdot_eff),
-                A.mult(.promote(8 * std.math.pi), A.powi(r_g, 2)),
-            );
+            const mdot_eff = eval("(1 + eta) * mdot_cgs", .{ .eta = eta, .mdot_cgs = mdot_cgs });
+            const flux_scale = eval("3 * c * c * mdot_eff / (8 * pi * r_g^2)", .{ .c = c_light, .mdot_eff = mdot_eff, .r_g = r_g });
             const r_i_cgs = A.mult(r_isco, r_g);
             const gm = A.mult(r_g, .promote(c_light * c_light));
             var self: Self = .{
@@ -152,8 +150,8 @@ pub fn Disc(comptime T: type) type {
                 .r_g = r_g,
                 .mdot = mdot_cgs,
                 .flux_scale = flux_scale,
-                .sqrt_2gmri = A.sqrt(A.mult(.promote(2), A.mult(gm, r_i_cgs))),
-                .s_plunge = A.sqrt(A.div(.promote(2.0 / 3.0), r_isco)),
+                .sqrt_2gmri = eval("sqrt(2 * (gm * r_i_cgs))", .{ .gm = gm, .r_i_cgs = r_i_cgs }),
+                .s_plunge = eval("sqrt(2.0 / 3.0 / r_isco)", .{ .r_isco = r_isco }),
                 .eps0 = .zero,
                 .y = &.{},
                 .tc = &.{},
@@ -163,7 +161,7 @@ pub fn Disc(comptime T: type) type {
             // Radiative temperature at the ISCO from the outer disc.
             const f_isco = disc.fluxNoReturn(T, r_isco, a, r_isco, eta);
             if (!(f_isco.x > 0)) return self; // delta_J = 0: no emission inside.
-            const tr4 = A.div(A.mult(flux_scale, f_isco), .promote(sigma_sb));
+            const tr4 = eval("flux_scale * f_isco / sigma", .{ .flux_scale = flux_scale, .f_isco = f_isco, .sigma = sigma_sb });
             const isco = self.iscoState(tr4);
             self.eps0 = isco.eps0;
 
@@ -189,11 +187,10 @@ pub fn Disc(comptime T: type) type {
                 const y0 = self.y[k - 1];
                 const h = self.y[k] - y0;
                 const k1 = self.dtc[k - 1];
-                const k2 = self.rhs(y0 + 0.5 * h, A.add(tc, A.mult(.promote(0.5 * h), k1)));
-                const k3 = self.rhs(y0 + 0.5 * h, A.add(tc, A.mult(.promote(0.5 * h), k2)));
-                const k4 = self.rhs(y0 + h, A.add(tc, A.mult(.promote(h), k3)));
-                const incr = A.add(A.add(k1, k4), A.mult(.promote(2), A.add(k2, k3)));
-                tc = A.add(tc, A.mult(.promote(h / 6.0), incr));
+                const k2 = self.rhs(y0 + 0.5 * h, eval("tc + 0.5 * h * k1", .{ .tc = tc, .h = h, .k1 = k1 }));
+                const k3 = self.rhs(y0 + 0.5 * h, eval("tc + 0.5 * h * k2", .{ .tc = tc, .h = h, .k2 = k2 }));
+                const k4 = self.rhs(y0 + h, eval("tc + h * k3", .{ .tc = tc, .h = h, .k3 = k3 }));
+                tc = eval("tc + h / 6.0 * (k1 + k4 + 2 * (k2 + k3))", .{ .tc = tc, .h = h, .k1 = k1, .k2 = k2, .k3 = k3, .k4 = k4 });
                 self.tc[k] = tc;
                 self.dtc[k] = self.rhs(self.y[k], tc);
             }
@@ -208,7 +205,7 @@ pub fn Disc(comptime T: type) type {
 
         /// kerrbb's Mdot_eff = (1 + eta) Mdot for the true accretion rate.
         pub fn mdotEff(self: Self, mdot: T) T {
-            return A.mult(A.add(.one, self.eta), mdot);
+            return eval("(1 + eta) * mdot", .{ .eta = self.eta, .mdot = mdot });
         }
 
         pub fn inside(self: Self, r: T) bool {
@@ -221,27 +218,28 @@ pub fn Disc(comptime T: type) type {
         // Radial position is y = sqrt(r_I / r - 1) throughout.
 
         fn radiusCgs(self: Self, y: T) T {
-            return A.div(A.mult(self.r_isco, self.r_g), A.add(.one, A.powi(y, 2)));
+            return eval("self.r_isco * self.r_g / (1 + y^2)", .{ .self = self, .y = y });
         }
 
         /// |U^r| / c = sqrt(2 / (3 r_I)) y^3 + alpha^(1/2) c_s,I / c.
         fn radialVelocity(self: Self, y: T) T {
-            return A.add(A.mult(self.s_plunge, A.powi(y, 3)), self.eps0);
+            return eval("self.s_plunge * y^3 + self.eps0", .{ .self = self, .y = y });
         }
 
         /// Surface density (cgs).
         fn surfaceDensity(self: Self, y: T) T {
-            const r_cgs = self.radiusCgs(y);
-            return A.div(
-                self.mdot,
-                A.mult(A.mult(.promote(2 * std.math.pi * c_light), r_cgs), self.radialVelocity(y)),
-            );
+            return eval("mdot / (2 * pi * c * r * v)", .{
+                .mdot = self.mdot,
+                .c = c_light,
+                .r = self.radiusCgs(y),
+                .v = self.radialVelocity(y),
+            });
         }
 
         /// K = Sigma sqrt(2 G M r_I) / r^2 (cgs), so that rho = K / c_s and
         /// P = K c_s.
         fn kFactor(self: Self, y: T) T {
-            return A.div(A.mult(self.surfaceDensity(y), self.sqrt_2gmri), A.powi(self.radiusCgs(y), 2));
+            return eval("sigma * self.sqrt_2gmri / r^2", .{ .sigma = self.surfaceDensity(y), .self = self, .r = self.radiusCgs(y) });
         }
 
         const State = struct { cs: T, rho: T };
@@ -254,14 +252,13 @@ pub fn Disc(comptime T: type) type {
         fn state(self: Self, k: T, tc: T) State {
             const p_rad = self.pRad(tc);
             const b_tc = self.bT(tc);
-            const discriminant = A.add(A.powi(p_rad, 2), A.mult(.promote(4), A.mult(A.powi(k, 2), b_tc)));
-            const cs = A.div(A.add(p_rad, A.sqrt(discriminant)), A.mult(.promote(2), k));
+            const cs = eval("(p_rad + sqrt(p_rad^2 + 4 * (k^2 * b_tc))) / (2 * k)", .{ .p_rad = p_rad, .k = k, .b_tc = b_tc });
             return .{ .cs = cs, .rho = A.div(k, cs) };
         }
 
         fn pRad(self: Self, tc: T) T {
             if (!self.opts.radiation_pressure) return .zero;
-            return A.mult(.promote(a_rad / 3.0), A.powi(tc, 4));
+            return eval("a_rad / 3.0 * tc^4", .{ .a_rad = a_rad, .tc = tc });
         }
 
         fn bT(self: Self, tc: T) T {
@@ -271,9 +268,13 @@ pub fn Disc(comptime T: type) type {
 
         fn opacity(self: Self, rho: T, tc: T) T {
             if (!self.opts.free_free) return .promote(kappa_es);
-            // kappa_ff0 rho T^(-7/2)
-            const t72 = A.mult(A.powi(tc, 3), A.sqrt(tc));
-            return A.add(.promote(kappa_es), A.div(A.mult(.promote(kappa_ff0), rho), t72));
+            // Electron scattering plus free-free, kappa_ff0 rho T^(-7/2).
+            return eval("kappa_es + kappa_ff0 * rho / (tc^3 * sqrt(tc))", .{
+                .kappa_es = kappa_es,
+                .kappa_ff0 = kappa_ff0,
+                .rho = rho,
+                .tc = tc,
+            });
         }
 
         /// dT_c/dy from the adiabatic condition de = h drho.
@@ -293,39 +294,36 @@ pub fn Disc(comptime T: type) type {
             const y_t: T = .promote(y);
             const k = self.kFactor(y_t);
             const cs = self.state(k, tc).cs;
-            const cs2 = A.powi(cs, 2);
             const a_r = if (self.opts.radiation_pressure) a_rad else 0.0;
-            const b: T = .promote(if (self.opts.gas_pressure) b_gas else 0.0);
+            const b = if (self.opts.gas_pressure) b_gas else 0.0;
             const tc3 = A.powi(tc, 3);
-            const tc4 = A.mult(tc3, tc);
+            const v = .{ .k = k, .cs = cs, .cs2 = A.powi(cs, 2), .tc = tc, .tc3 = tc3, .tc4 = A.mult(tc3, tc), .a_r = a_r, .b = b };
 
             // Partial derivatives of F(c_s, K, T_c), and the implicit ones of c_s.
-            const f_c = A.sub(A.mult(.promote(2), A.mult(k, cs)), A.mult(.promote(a_r / 3.0), tc4));
-            const f_k = A.sub(cs2, A.mult(b, tc));
-            const f_t = A.add(A.mult(.promote(4 * a_r / 3.0), A.mult(tc3, cs)), A.mult(k, b)).neg();
-            const dcs_dk = A.div(f_k, f_c).neg();
-            const dcs_dt = A.div(f_t, f_c).neg();
+            const f_c = eval("2 * (k * cs) - a_r / 3.0 * tc4", v);
+            const f_k = eval("cs2 - b * tc", v);
+            const f_t = eval("-(4 * a_r / 3.0 * (tc3 * cs) + k * b)", v);
+            const dcs_dk = eval("-(f_k / f_c)", .{ .f_k = f_k, .f_c = f_c });
+            const dcs_dt = eval("-(f_t / f_c)", .{ .f_t = f_t, .f_c = f_c });
 
             // e = (3/2) K b T_c / c_s + a T_c^4 and rho = K / c_s, differentiated.
-            const de_dk = A.mult(A.mult(.promote(1.5), b), A.sub(A.div(tc, cs), A.div(A.mult(A.mult(k, tc), dcs_dk), cs2)));
-            const de_dt = A.add(
-                A.mult(A.mult(.promote(1.5), b), A.sub(A.div(k, cs), A.div(A.mult(A.mult(k, tc), dcs_dt), cs2))),
-                A.mult(.promote(4 * a_r), tc3),
-            );
-            const drho_dk = A.sub(A.div(.one, cs), A.div(A.mult(k, dcs_dk), cs2));
-            const drho_dt = A.div(A.mult(k, dcs_dt), cs2).neg();
+            const w = .{ .v = v, .dcs_dk = dcs_dk, .dcs_dt = dcs_dt };
+            const de_dk = eval("1.5 * v.b * (v.tc / v.cs - v.k * v.tc * dcs_dk / v.cs2)", w);
+            const de_dt = eval("1.5 * v.b * (v.k / v.cs - v.k * v.tc * dcs_dt / v.cs2) + 4 * v.a_r * v.tc3", w);
+            const drho_dk = eval("1 / v.cs - v.k * dcs_dk / v.cs2", w);
+            const drho_dt = eval("-(v.k * dcs_dt / v.cs2)", w);
 
             // h = (P + e) / rho = c_s^2 + (3/2) b T_c + a T_c^4 c_s / K.
-            const enthalpy = A.add(A.add(cs2, A.mult(A.mult(.promote(1.5), b), tc)), A.div(A.mult(.promote(a_r), A.mult(tc4, cs)), k));
-            const dtc_dk = A.div(
-                A.sub(de_dk, A.mult(enthalpy, drho_dk)),
-                A.sub(de_dt, A.mult(enthalpy, drho_dt)),
-            ).neg();
-            const dlnk_dx = A.sub(
-                A.div(.promote(3), .promote(1 + y * y)),
-                A.div(A.mult(.promote(1.5 * y), self.s_plunge), self.radialVelocity(y_t)),
-            );
-            return A.mult(A.mult(dtc_dk, A.mult(k, dlnk_dx)), .promote(2 * y));
+            const enthalpy = eval("cs2 + 1.5 * b * tc + a_r * (tc4 * cs) / k", v);
+            const dtc_dk = eval("-((de_dk - h * drho_dk) / (de_dt - h * drho_dt))", .{
+                .de_dk = de_dk,
+                .de_dt = de_dt,
+                .drho_dk = drho_dk,
+                .drho_dt = drho_dt,
+                .h = enthalpy,
+            });
+            const dlnk_dx = eval("3 / (1 + y * y) - 1.5 * y * self.s_plunge / u", .{ .y = y, .self = self, .u = self.radialVelocity(y_t) });
+            return eval("dtc_dk * (k * dlnk_dx) * (2 * y)", .{ .dtc_dk = dtc_dk, .k = k, .dlnk_dx = dlnk_dx, .y = y });
         }
 
         /// c_s,I and T_c,I from the ISCO surface temperature, given as
@@ -349,14 +347,14 @@ pub fn Disc(comptime T: type) type {
         fn iscoState(self: Self, tr4: T) struct { tc: T, eps0: T } {
             const sqrt_alpha = @sqrt(self.opts.alpha);
             const r_i_cgs = A.mult(self.r_isco, self.r_g);
-            const q = A.div(self.mdot, A.mult(.promote(2 * std.math.pi * sqrt_alpha), r_i_cgs));
+            const q = eval("mdot / (2 * pi * sqrt_alpha * r_i_cgs)", .{ .mdot = self.mdot, .sqrt_alpha = sqrt_alpha, .r_i_cgs = r_i_cgs });
             const max_iter = 200;
             var kappa: T = .promote(kappa_es);
             var iter: usize = 1;
             while (true) : (iter += 1) {
                 const st = self.closureAtOpacity(kappa, q, tr4, r_i_cgs);
                 const sigma_i = A.div(q, st.cs);
-                const h_i = A.div(A.mult(st.cs, A.powi(r_i_cgs, 2)), self.sqrt_2gmri);
+                const h_i = eval("cs * r_i_cgs^2 / self.sqrt_2gmri", .{ .cs = st.cs, .r_i_cgs = r_i_cgs, .self = self });
                 const next = self.opacity(A.div(sigma_i, h_i), st.tc);
                 const done = @abs(next.x / kappa.x - 1) < 1e-14 or iter == max_iter;
                 kappa = A.sqrt(A.mult(kappa, next));
@@ -367,25 +365,26 @@ pub fn Disc(comptime T: type) type {
         /// c_s,I and T_c,I at a fixed opacity `kappa`: the root of
         /// c_s^(9/4) - B c_s^(5/4) - A = 0 by Newton's method (see `iscoState`).
         fn closureAtOpacity(self: Self, kappa: T, q: T, tr4: T, r_i_cgs: T) struct { cs: T, tc: T } {
-            const tq = A.sqrt(A.sqrt(A.mult(A.mult(.promote(3.0 / 8.0), kappa), A.mult(q, tr4))));
+            const tq = eval("sqrt(sqrt(3.0 / 8.0 * kappa * (q * tr4)))", .{ .kappa = kappa, .q = q, .tr4 = tr4 });
             const coef_a = A.mult(.promote(if (self.opts.gas_pressure) b_gas else 0.0), tq);
             // B; zero without radiation pressure.
-            const coef_b: T = if (self.opts.radiation_pressure) A.div(
-                A.mult(A.mult(.promote(sigma_sb / (2 * c_light)), A.mult(kappa, tr4)), A.powi(r_i_cgs, 2)),
-                self.sqrt_2gmri,
+            const coef_b: T = if (self.opts.radiation_pressure) eval(
+                "sigma / (2 * c) * (kappa * tr4) * r_i_cgs^2 / self.sqrt_2gmri",
+                .{ .sigma = sigma_sb, .c = c_light, .kappa = kappa, .tr4 = tr4, .r_i_cgs = r_i_cgs, .self = self },
             ) else .zero;
             // Newton on g(c) = c^(9/4) - B c^(5/4) - A, from c = A^(4/9) + B.
-            var cs = A.add(A.exp(A.mult(.promote(4.0 / 9.0), A.log(A.add(coef_a, .promote(1e-300))))), coef_b);
+            var cs = eval("exp(4.0 / 9.0 * log(coef_a + 1e-300)) + coef_b", .{ .coef_a = coef_a, .coef_b = coef_b });
             for (0..60) |_| {
                 const c14 = A.sqrt(A.sqrt(cs));
                 const c54 = A.mult(cs, c14);
-                const g = A.sub(A.sub(A.mult(cs, c54), A.mult(coef_b, c54)), coef_a);
-                const dg = A.sub(A.mult(.promote(2.25), c54), A.mult(A.mult(.promote(1.25), coef_b), c14));
+                const nv = .{ .cs = cs, .c14 = c14, .c54 = c54, .A = coef_a, .B = coef_b };
+                const g = eval("cs * c54 - B * c54 - A", nv);
+                const dg = eval("2.25 * c54 - 1.25 * B * c14", nv);
                 const step = A.div(g, dg);
                 cs = A.sub(cs, step);
                 if (@abs(step.x) <= 1e-15 * cs.x) break;
             }
-            return .{ .cs = cs, .tc = A.div(tq, A.sqrt(A.sqrt(cs))) };
+            return .{ .cs = cs, .tc = eval("tq / sqrt(sqrt(cs))", .{ .tq = tq, .cs = cs }) };
         }
 
         /// Central temperature (cubic Hermite in y on the RK4 grid).
@@ -399,18 +398,27 @@ pub fn Disc(comptime T: type) type {
                 if (self.y[mid] <= yv.x) lo = mid else hi = mid;
             }
             const h = self.y[hi] - self.y[lo];
-            const t = A.div(A.sub(yv, .promote(self.y[lo])), .promote(h));
+            const t = eval("(yv - y_lo) / h", .{ .yv = yv, .y_lo = self.y[lo], .h = h });
             const t2 = A.powi(t, 2);
-            const t3 = A.mult(t2, t);
-            const h00 = A.add(A.sub(A.mult(.promote(2), t3), A.mult(.promote(3), t2)), .one);
-            const h10 = A.add(A.sub(t3, A.mult(.promote(2), t2)), t);
-            const h01 = A.add(A.mult(.promote(-2), t3), A.mult(.promote(3), t2));
-            const h11 = A.sub(t3, t2);
-            var out = A.mult(h00, self.tc[lo]);
-            out = A.add(out, A.mult(A.mult(h10, .promote(h)), self.dtc[lo]));
-            out = A.add(out, A.mult(h01, self.tc[hi]));
-            out = A.add(out, A.mult(A.mult(h11, .promote(h)), self.dtc[hi]));
-            return out;
+            const ht = .{ .t = t, .t2 = t2, .t3 = A.mult(t2, t) };
+            // Hermite basis on [y_lo, y_hi].
+            const basis = .{
+                .h00 = eval("2 * t3 - 3 * t2 + 1", ht),
+                .h10 = eval("t3 - 2 * t2 + t", ht),
+                .h01 = eval("-2 * t3 + 3 * t2", ht),
+                .h11 = eval("t3 - t2", ht),
+            };
+            return eval("h00 * tc_lo + h10 * h * dtc_lo + h01 * tc_hi + h11 * h * dtc_hi", .{
+                .h00 = basis.h00,
+                .h10 = basis.h10,
+                .h01 = basis.h01,
+                .h11 = basis.h11,
+                .h = h,
+                .tc_lo = self.tc[lo],
+                .dtc_lo = self.dtc[lo],
+                .tc_hi = self.tc[hi],
+                .dtc_hi = self.dtc[hi],
+            });
         }
 
         /// T_R^4 = 8 T_c^4 / (3 kappa Sigma) at y, from the central temperature.
@@ -418,7 +426,7 @@ pub fn Disc(comptime T: type) type {
             const sigma = self.surfaceDensity(y);
             const st = self.state(self.kFactor(y), tc);
             const kappa = self.opacity(st.rho, tc);
-            return A.div(A.mult(.promote(8.0 / 3.0), A.powi(tc, 4)), A.mult(kappa, sigma));
+            return eval("8.0 / 3.0 * tc^4 / (kappa * sigma)", .{ .tc = tc, .kappa = kappa, .sigma = sigma });
         }
 
         // ------------------------------------------------------------------
@@ -427,16 +435,16 @@ pub fn Disc(comptime T: type) type {
         pub fn flux(self: Self, r: T) T {
             if (!self.inside(r)) return disc.fluxNoReturn(T, r, self.a, self.r_isco, self.eta);
             if (self.y.len == 0) return .zero;
-            const y = A.sqrt(A.sub(A.div(self.r_isco, r), .one));
+            const y = eval("sqrt(self.r_isco / r - 1)", .{ .self = self, .r = r });
             const tr4 = self.radiative4(y, self.centralTemperature(y));
-            return A.div(A.mult(.promote(sigma_sb), tr4), self.flux_scale);
+            return eval("sigma * tr4 / self.flux_scale", .{ .sigma = sigma_sb, .tr4 = tr4, .self = self });
         }
 
         /// Local colour-correction factor inside the ISCO; null outside, where
         /// the disc's f_col applies.
         pub fn fcolInside(self: Self, r: T) ?T {
             if (!self.inside(r)) return null;
-            return A.mult(self.fcol_isco, A.exp(A.mult(self.xi, A.log(A.div(self.r_isco, r)))));
+            return eval("self.fcol_isco * exp(self.xi * log(self.r_isco / r))", .{ .self = self, .r = r });
         }
     };
 }

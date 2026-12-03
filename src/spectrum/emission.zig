@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const constants = @import("../constants.zig");
+const eval = @import("../expr.zig").eval;
 const disc = @import("../disc.zig");
 const returning = @import("../returning.zig");
 const plunge = @import("../plunge.zig");
@@ -83,16 +84,14 @@ pub fn EmissionModel(comptime T: type) type {
         pub fn emitter(self: Self, area: T, r: T, g: T, cos_em: T) ?struct { f: T, weight: T, x0: T } {
             const f = self.flux(r);
             if (!(f.x > 0)) return null;
-            const upsilon: T = if (self.params.limb_darkening)
-                A.add(.promote(0.5), A.mult(.promote(0.75), cos_em))
-            else
-                .one;
-            var weight = A.mult(self.n0, A.mult(area, upsilon));
-            var x0 = A.div(self.mu, A.mult(g, A.sqrt(A.sqrt(f))));
+            const upsilon: T = if (self.params.limb_darkening) eval("0.5 + 0.75 * cos_em", .{ .cos_em = cos_em }) else .one;
+            var weight = eval("n0 * (area * upsilon)", .{ .n0 = self.n0, .area = area, .upsilon = upsilon });
+            // x0 = mu / (g ftilde^(1/4)): E / kT_obs per keV.
+            var x0 = eval("mu / (g * sqrt(sqrt(f)))", .{ .mu = self.mu, .g = g, .f = f });
             if (self.plunging) |d| if (d.fcolInside(r)) |fc| {
                 // N0 ~ fcol^-4 and mu ~ fcol^-1 were set with the disc's fcol.
                 const ratio = A.div(self.params.fcol, fc);
-                weight = A.mult(weight, A.powi(ratio, 4));
+                weight = eval("weight * ratio^4", .{ .weight = weight, .ratio = ratio });
                 x0 = A.mult(x0, ratio);
             };
             return .{ .f = f, .weight = weight, .x0 = x0 };

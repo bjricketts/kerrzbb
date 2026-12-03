@@ -2,6 +2,7 @@
 //! (2005), eqs. (16) and (17).
 
 const std = @import("std");
+const eval = @import("expr.zig").eval;
 const kerrz = @import("kerrz");
 
 pub const G: f64 = 6.67430e-8; // cm^3 g^-1 s^-2
@@ -32,21 +33,12 @@ pub const mu_unit: f64 = keV / (k_B * std.math.pow(
 
 /// Eq. (16). `mass` in M_sun, `distance` in kpc.
 pub fn normalisation(comptime T: type, fcol: T, mass: T, distance: T) T {
-    const A = T.Algebra;
-    return A.mult(
-        .promote(N0_unit),
-        A.div(A.powi(A.div(mass, distance), 2), A.powi(fcol, 4)),
-    );
+    return eval("N0_unit * ((mass / distance)^2 / fcol^4)", .{ .N0_unit = N0_unit, .mass = mass, .distance = distance, .fcol = fcol });
 }
 
 /// Eq. (17). `mdot_eff` in units of 1e18 g/s, `mass` in M_sun.
 pub fn temperatureScale(comptime T: type, fcol: T, mdot_eff: T, mass: T) T {
-    const A = T.Algebra;
-    const mdot_quarter = A.sqrt(A.sqrt(mdot_eff));
-    return A.div(
-        A.mult(.promote(mu_unit), A.sqrt(mass)),
-        A.mult(fcol, mdot_quarter),
-    );
+    return eval("mu_unit * sqrt(mass) / (fcol * sqrt(sqrt(mdot_eff)))", .{ .mu_unit = mu_unit, .mass = mass, .fcol = fcol, .mdot_eff = mdot_eff });
 }
 
 test "normalisations match Li et al. (2005)" {

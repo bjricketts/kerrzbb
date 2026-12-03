@@ -29,6 +29,7 @@
 const std = @import("std");
 const kerrz = @import("kerrz");
 const disc = @import("disc.zig");
+const eval = @import("expr.zig").eval;
 const quadrature = @import("quadrature.zig");
 const parallel = @import("parallel.zig");
 const trace_guard = @import("trace_guard.zig");
@@ -187,7 +188,7 @@ fn Setup(comptime T: type) type {
                 return .{ .g = em.g, .cos_em = em.cos_em };
             }
             const g = kerrz.redshift.keplerianRedshiftAsymptotic(T, self.metric, hit.geod, hit.res.?);
-            return .{ .g = g, .cos_em = A.div(A.mult(g, A.sqrt(hit.geod.eta)), hit.r) };
+            return .{ .g = g, .cos_em = eval("g * sqrt(carter) / r", .{ .g = g, .carter = hit.geod.eta, .r = hit.r }) };
         }
 
         /// Redshift and emission angle for a Keplerian emitter at `r`, from
@@ -195,8 +196,8 @@ fn Setup(comptime T: type) type {
         /// (1 - Omega lambda), cos theta_e = g sqrt(Q) / r.
         fn emission(self: Self, r: T, lambda: T, carter: T) struct { g: T, cos_em: T } {
             const orb = disc.Orbit(T).init(r, self.a);
-            const g = A.div(orb.energyFactor(), A.sub(.one, A.mult(orb.omega, lambda)));
-            const cos_em = A.div(A.mult(g, A.sqrt(carter)), r);
+            const g = eval("ef / (1 - omega * lambda)", .{ .ef = orb.energyFactor(), .omega = orb.omega, .lambda = lambda });
+            const cos_em = eval("g * sqrt(carter) / r", .{ .g = g, .carter = carter, .r = r });
             return .{ .g = g, .cos_em = cos_em };
         }
     };
@@ -326,10 +327,10 @@ fn outerSamples(
         const r_val = opts.r_break * @exp(u * log_span);
         const r: T = .promote(r_val);
         const dr = r_val * log_span * 0.5 * w[ir];
-        const carter = A.mult(A.sub(A.powi(r, 2), A.powi(s.a, 2)), A.powi(cos_i, 2));
+        const carter = eval("(r^2 - a^2) * cos_i^2", .{ .r = r, .a = s.a, .cos_i = cos_i });
         for (0..opts.n_theta) |j| {
             const phi = trapezoidAngle(j, opts.n_theta);
-            const lambda = A.mult(A.mult(r, .promote(@cos(phi))), sin_i).neg();
+            const lambda = eval("-(r * cos(phi) * sin_i)", .{ .r = r, .phi = phi, .sin_i = sin_i });
             const em = s.emission(r, lambda, carter);
             out[k] = .{
                 .weight = A.mult(cos_i, .promote(r_val * dr * dphi)),
@@ -421,12 +422,9 @@ pub fn traceImage(
             const log_span = A.sub(A.log(rho_b), log_a);
             for (dest, nodes, weights) |*o, xi, wi| {
                 const u = 0.5 * (xi + 1);
-                const rho = A.exp(A.add(log_a, A.mult(.promote(u), log_span)));
+                const rho = eval("exp(log_a + u * log_span)", .{ .log_a = log_a, .u = u, .log_span = log_span });
                 // d alpha d beta = rho d rho d theta, with d rho = rho log_span du.
-                const weight = A.mult(
-                    A.mult(A.powi(rho, 2), log_span),
-                    .promote(0.5 * wi * c.dtheta),
-                );
+                const weight = eval("rho^2 * log_span * (0.5 * wi * dtheta)", .{ .rho = rho, .log_span = log_span, .wi = wi, .dtheta = c.dtheta });
                 const ab = toImpact(T, rho, theta);
                 const hit = c.s.cross(ab[0], ab[1]);
                 if (hit.captured) {
