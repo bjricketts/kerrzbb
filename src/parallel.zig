@@ -50,6 +50,9 @@ pub fn forRange(
     for (0..n) |k| try results[k];
 }
 
+// ---------------------------------------------------------------------------
+// Tests
+
 test "forRange covers the range once and propagates errors" {
     const Ctx = struct {
         hits: []std.atomic.Value(u32),

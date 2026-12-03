@@ -328,7 +328,8 @@ inline fn evalNode(comptime N: type, args: anytype) NodeType(N, @TypeOf(args)) {
     }
 }
 
-// ---- tests ------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Tests
 
 const testing = std.testing;
 const kerrz = @import("kerrz");

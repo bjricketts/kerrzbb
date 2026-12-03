@@ -71,6 +71,9 @@ pub const plunge = @import("plunge.zig");
 pub const kerrzbb = @import("kerrzbb.zig");
 pub const c_api = @import("c_api.zig");
 
+// ---------------------------------------------------------------------------
+// Tests
+
 test {
     @import("std").testing.refAllDecls(@This());
 }

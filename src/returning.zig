@@ -87,14 +87,14 @@ pub const buildKernel = kernel_mod.buildKernel;
 pub const Profile = solve_mod.Profile;
 pub const solve = solve_mod.solve;
 
+// ---------------------------------------------------------------------------
+// Tests
+
 test {
     _ = frames;
     _ = kernel_mod;
     _ = solve_mod;
 }
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 const D0 = kerrz.DualNumber(f64, 0);

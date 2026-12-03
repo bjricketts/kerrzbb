@@ -472,14 +472,14 @@ pub fn photonFlux(
     try spec.binned(edges, out, opts.n_energy);
 }
 
+// ---------------------------------------------------------------------------
+// Tests
+
 test {
     _ = emission;
     _ = energy;
     _ = cache_mod;
 }
-
-// ---------------------------------------------------------------------------
-// Tests
 
 const testing = std.testing;
 

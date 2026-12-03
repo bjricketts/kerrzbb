@@ -49,6 +49,9 @@ pub fn temperatureScale(comptime T: type, fcol: T, mdot_eff: T, mass: T) T {
     return eval("mu_unit * sqrt(mass) / (fcol * sqrt(sqrt(mdot_eff)))", .{ .mu_unit = mu_unit, .mass = mass, .fcol = fcol, .mdot_eff = mdot_eff });
 }
 
+// ---------------------------------------------------------------------------
+// Tests
+
 test "normalisations match Li et al. (2005)" {
     try std.testing.expectApproxEqRel(0.07205, N0_unit, 1e-3);
     try std.testing.expectApproxEqRel(0.1202, mu_unit, 1e-3);

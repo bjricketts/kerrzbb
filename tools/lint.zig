@@ -38,6 +38,7 @@ pub const Rule = enum {
     fallible_deinit,
     no_safety_off,
     else_prong,
+    test_header,
 
     /// The rule's name in output and in `lint-allow` comments.
     pub fn name(r: Rule) []const u8 {
@@ -57,6 +58,7 @@ pub const Rule = enum {
             .fallible_deinit => "fallible-deinit",
             .no_safety_off => "no-safety-off",
             .else_prong => "else-prong",
+            .test_header => "test-header",
         };
     }
 
@@ -98,6 +100,8 @@ pub const Rule = enum {
             // Zen: edge cases matter; compile errors are better than runtime crashes.
             .else_prong => "switches list their cases instead of `else =>`, so a new case is a " ++
                 "compile error (switches on integers: lint-allow with the reason)",
+            // Zen: reduce the amount one must remember.
+            .test_header => "a file's tests all follow one header, a dashed line and `// Tests`",
         };
     }
 
@@ -175,6 +179,7 @@ pub fn lintSource(gpa: std.mem.Allocator, source: [:0]const u8, out: *std.ArrayL
     try l.scanComments();
     try l.scanTokens();
     try l.checkFormat();
+    try l.checkTestHeader();
     try l.checkFunctions();
 
     std.mem.sort(Finding, l.out.items, {}, struct {
@@ -470,6 +475,36 @@ const Linter = struct {
         const diff = std.mem.indexOfDiff(u8, rendered[0..n], l.source[0..n]) orelse n;
         const line_start = if (std.mem.lastIndexOfScalar(u8, l.source[0..diff], '\n')) |k| k + 1 else 0;
         try l.report(line_start, .fmt, "not formatted: run zig fmt", "");
+    }
+
+    /// The header is a line of 10 or more dashes after `// `, then `// Tests`.
+    fn testHeaderOffset(l: *const Linter) ?usize {
+        var lines = std.mem.splitScalar(u8, l.source, '\n');
+        var prev_dashes = false;
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trimRight(u8, line, " \r");
+            if (prev_dashes and std.mem.eql(u8, trimmed, "// Tests")) {
+                return @intFromPtr(line.ptr) - @intFromPtr(l.source.ptr);
+            }
+            prev_dashes = std.mem.startsWith(u8, trimmed, "// ----------") and
+                std.mem.trim(u8, trimmed[3..], "-").len == 0;
+        }
+        return null;
+    }
+
+    fn checkTestHeader(l: *Linter) !void {
+        const header = l.testHeaderOffset();
+        for (l.tree.rootDecls()) |decl| {
+            if (l.tree.nodeTag(decl) != .test_decl) continue;
+            const start = l.starts[l.tree.firstToken(decl)];
+            if (header) |h| {
+                if (start > h) continue;
+                try l.report(start, .test_header, "test above the `// Tests` header: move it below", "");
+            } else {
+                try l.report(start, .test_header, "tests without a `// Tests` header", "");
+            }
+            return;
+        }
     }
 
     fn checkFunctions(l: *Linter) !void {
@@ -771,7 +806,8 @@ fn collectFiles(gpa: std.mem.Allocator, path: []const u8, files: *std.ArrayList(
     }
 }
 
-// ---- tests ------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Tests
 
 const testing = std.testing;
 
@@ -781,10 +817,11 @@ fn expectRules(source: [:0]const u8, expected: []const Rule) !void {
     try lintSource(testing.allocator, source, &found);
     var got: std.ArrayList(Rule) = .empty;
     defer got.deinit(testing.allocator);
-    // Snippets are not zig fmt output unless the test is about fmt.
-    const check_fmt = std.mem.indexOfScalar(Rule, expected, .fmt) != null;
+    // Snippets are not zig fmt output and have no test header, unless the
+    // test is about those rules.
     for (found.items) |f| {
-        if (f.rule != .fmt or check_fmt) try got.append(testing.allocator, f.rule);
+        const whole_file = f.rule == .fmt or f.rule == .test_header;
+        if (!whole_file or std.mem.indexOfScalar(Rule, expected, f.rule) != null) try got.append(testing.allocator, f.rule);
     }
     try testing.expectEqualSlices(Rule, expected, got.items);
 }
@@ -976,6 +1013,14 @@ test "lint-allow suppresses one rule on its line or the next" {
         \\    _ = .{ &a, &b, &c };
         \\}
     , &.{.no_undefined});
+}
+
+test "tests follow the header" {
+    const header = "// " ++ "-" ** 75 ++ "\n// Tests\n\n";
+    try expectRules("fn f() void {}\n\n" ++ header ++ "test \"a\" {}\n", &.{});
+    try expectRules("fn f() void {}\n\ntest \"a\" {}\n", &.{.test_header});
+    try expectRules("test \"a\" {}\n\n" ++ header ++ "test \"b\" {}\n", &.{.test_header});
+    try expectRules("fn f() void {}\n", &.{});
 }
 
 test "lint-allow-file covers the whole file" {
