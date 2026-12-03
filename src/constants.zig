@@ -2,16 +2,25 @@
 //! (2005), eqs. (16) and (17).
 
 const std = @import("std");
+const eval = @import("expr.zig").eval;
 const kerrz = @import("kerrz");
 
-pub const G: f64 = 6.67430e-8; // cm^3 g^-1 s^-2
-pub const c: f64 = 2.99792458e10; // cm s^-1
-pub const h: f64 = 6.62607015e-27; // erg s
-pub const k_B: f64 = 1.380649e-16; // erg K^-1
-pub const sigma_SB: f64 = 5.670374419e-5; // erg cm^-2 s^-1 K^-4
-pub const M_sun: f64 = 1.98847e33; // g
-pub const kpc: f64 = 3.0856775814913673e21; // cm
-pub const keV: f64 = 1.602176634e-9; // erg
+/// Gravitational constant, cm^3 g^-1 s^-2.
+pub const G: f64 = 6.67430e-8;
+/// Speed of light, cm s^-1.
+pub const c: f64 = 2.99792458e10;
+/// Planck constant, erg s.
+pub const h: f64 = 6.62607015e-27;
+/// Boltzmann constant, erg K^-1.
+pub const k_B: f64 = 1.380649e-16;
+/// Stefan-Boltzmann constant, erg cm^-2 s^-1 K^-4.
+pub const sigma_SB: f64 = 5.670374419e-5;
+/// Solar mass, g.
+pub const M_sun: f64 = 1.98847e33;
+/// Kiloparsec, cm.
+pub const kpc: f64 = 3.0856775814913673e21;
+/// Kiloelectronvolt, erg.
+pub const keV: f64 = 1.602176634e-9;
 
 /// Gravitational radius GM/c^2 of one solar mass in cm.
 pub const r_g_sun: f64 = G * M_sun / (c * c);
@@ -32,22 +41,16 @@ pub const mu_unit: f64 = keV / (k_B * std.math.pow(
 
 /// Eq. (16). `mass` in M_sun, `distance` in kpc.
 pub fn normalisation(comptime T: type, fcol: T, mass: T, distance: T) T {
-    const A = T.Algebra;
-    return A.mult(
-        .promote(N0_unit),
-        A.div(A.powi(A.div(mass, distance), 2), A.powi(fcol, 4)),
-    );
+    return eval("N0_unit * ((mass / distance)^2 / fcol^4)", .{ .N0_unit = N0_unit, .mass = mass, .distance = distance, .fcol = fcol });
 }
 
 /// Eq. (17). `mdot_eff` in units of 1e18 g/s, `mass` in M_sun.
 pub fn temperatureScale(comptime T: type, fcol: T, mdot_eff: T, mass: T) T {
-    const A = T.Algebra;
-    const mdot_quarter = A.sqrt(A.sqrt(mdot_eff));
-    return A.div(
-        A.mult(.promote(mu_unit), A.sqrt(mass)),
-        A.mult(fcol, mdot_quarter),
-    );
+    return eval("mu_unit * sqrt(mass) / (fcol * sqrt(sqrt(mdot_eff)))", .{ .mu_unit = mu_unit, .mass = mass, .fcol = fcol, .mdot_eff = mdot_eff });
 }
+
+// ---------------------------------------------------------------------------
+// Tests
 
 test "normalisations match Li et al. (2005)" {
     try std.testing.expectApproxEqRel(0.07205, N0_unit, 1e-3);

@@ -129,7 +129,7 @@ pub fn main() !void {
     if (args.len >= 3) {
         const file = try std.fs.cwd().createFile(args[2], .{});
         defer file.close();
-        var buf: [4096]u8 = undefined;
+        var buf: [4096]u8 = @splat(0);
         var writer = file.writer(&buf);
         const w = &writer.interface;
         try w.writeAll("{\"cases\": [");

@@ -1,4 +1,4 @@
-//! Observer-plane integration (stage B of PLAN.md).
+//! The disc image: integration over the observer's sky.
 //!
 //! Produces weighted samples {w_k, r_k, g_k, cos_k} such that, for any
 //! function h of the emission radius, redshift and emission angle,
@@ -8,23 +8,30 @@
 //! with dOmega~_obs = d alpha d beta in units of r_g^2 (Li et al. 2005, eq. 14).
 //! Only the primary image is included, as in KERRBB.
 //!
-//! Two constructions are provided:
+//! With `Options.plunging`, the image of the plunging region between the
+//! horizon and r_in is added as a second panel (r_in should then be the ISCO).
+//! Inside the ISCO the emitter follows the plunging geodesic (kerrz
+//! `orbits.plungingFourVelocity`, Mummery & Balbus 2022) and its redshift comes
+//! from kerrz `redshift.keplerianRedshiftAsymptotic`.
 //!
-//! - `traceImage` (B1, production): a boundary-fitted polar grid on the image
+//! Two constructions are provided (the validation/ scripts call them B1 and
+//! B2):
+//!
+//! - `traceImage` (production): a boundary-fitted polar grid on the image
 //!   plane. For each image angle the radii of the r_in and r_break contours
 //!   are root-solved, with their parameter derivatives from the implicit
 //!   function theorem, and a Gauss-Legendre rule in log(rho) is placed between
 //!   them. Beyond r_break a weak-field approximation is used. All samples carry
 //!   derivatives with respect to whatever slots `T` holds.
-//! - `tracePixels` (B2, cross-check): a fixed polar pixel grid that keeps rays
+//! - `tracePixels` (cross-check): a fixed polar pixel grid that keeps rays
 //!   landing in [r_in, r_break], plus the same outer region. Values only.
 
 const std = @import("std");
 const kerrz = @import("kerrz");
 const disc = @import("disc.zig");
+const eval = @import("expr.zig").eval;
 const quadrature = @import("quadrature.zig");
 const parallel = @import("parallel.zig");
-const trace_guard = @import("trace_guard.zig");
 
 const KerrMetric = kerrz.KerrMetric;
 const FourVector = kerrz.FourVector;
@@ -32,19 +39,26 @@ const NullGeodesic = kerrz.NullGeodesic;
 const D0 = kerrz.DualNumber(f64, 0);
 const D1 = kerrz.DualNumber(f64, 1);
 
-/// kerrz's geodesic solutions are unreliable for |a| below this (PLAN.md §0).
+/// kerrz's geodesic solutions lose accuracy as a -> 0, so smaller spins are
+/// rejected.
 pub const min_abs_spin: f64 = 1e-3;
+/// Largest |a| accepted.
 pub const max_abs_spin: f64 = 0.9999;
 /// Nearly tangent rays lose precision in kerrz beyond this inclination.
 pub const max_inclination: f64 = std.math.degreesToRadians(89.0);
 
+/// Errors of the image construction: parameters outside the supported
+/// ranges, an image-plane contour that cannot be found, invalid options.
 pub const Error = error{
     SpinOutOfRange,
     InclinationOutOfRange,
     ContourNotBracketed,
     ContourNotConverged,
+    InvalidOptions,
 } || std.mem.Allocator.Error;
 
+/// One image-plane sample: a patch of the observer's sky, where its ray
+/// meets the disc, and the redshift and emission angle there.
 pub fn Sample(comptime T: type) type {
     return struct {
         /// Solid-angle weight d alpha d beta, in r_g^2.
@@ -62,6 +76,7 @@ pub fn Sample(comptime T: type) type {
     };
 }
 
+/// Resolution of the boundary-fitted image (B1) and the observer.
 pub const Options = struct {
     /// Image-plane angles (trapezoid rule, spectrally accurate for periodic
     /// integrands).
@@ -79,12 +94,37 @@ pub const Options = struct {
     observer_distance: f64 = 1e12,
     /// Threads for the ray tracing (0: one per CPU).
     n_threads: usize = 1,
+    /// Include the image of the plunging region, from just outside the horizon
+    /// to r_in.
+    plunging: bool = false,
+    /// Gauss-Legendre nodes in log(rho) between the inner-shadow contour and
+    /// the r_in contour (used when `plunging` is set).
+    n_plunge: usize = 48,
+    /// The plunging panel ends at r_lo = r_+ (1 + horizon_offset). kerrz
+    /// reports every crossing below 1.01 r_+ as captured, so this must exceed
+    /// 0.01. The emission cut off is redshifted towards nothing (g -> 0 at
+    /// the horizon).
+    horizon_offset: f64 = 0.02,
 };
+
+/// Image-plane radii per image angle inside r_break (both panels).
+fn strongCount(opts: Options) usize {
+    return opts.n_rho + if (opts.plunging) opts.n_plunge else 0;
+}
+
+/// Inner end of the plunging panel.
+fn plungeInnerRadius(comptime T: type, metric: KerrMetric(T), opts: Options) T {
+    return T.Algebra.mult(metric.horizon_radius, .promote(1 + opts.horizon_offset));
+}
 
 /// Check the spin and inclination ranges supported by the ray tracing.
 pub fn checkParameters(a: f64, incl: f64) Error!void {
     if (@abs(a) < min_abs_spin or @abs(a) > max_abs_spin) return Error.SpinOutOfRange;
     if (!(incl > 0 and incl <= max_inclination)) return Error.InclinationOutOfRange;
+}
+
+fn checkOptions(opts: Options) Error!void {
+    if (opts.plunging and !(opts.n_plunge >= 2 and opts.horizon_offset > 0.011)) return Error.InvalidOptions;
 }
 
 /// Everything needed to trace rays for one (a, incl).
@@ -114,38 +154,47 @@ fn Setup(comptime T: type) type {
             /// the equatorial plane.
             captured: bool,
             escaped: bool,
+            /// The trace, needed for the redshift of plunging emitters.
+            res: kerrz.TraceResult(T),
         };
 
         /// First equatorial crossing of the ray with impact parameters
         /// (alpha, beta).
         fn cross(self: Self, alpha: T, beta: T) Hit {
-            // Rays that kerrz cannot trace safely are moved by a
-            // tiny relative change of the image radius (see trace_guard.zig).
-            var geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, alpha, beta);
-            var k: usize = 0;
-            while (trace_guard.unsafe(self.a.x, geod.eta.x, geod.lambda.x, self.x_obs.r.x)) : (k += 1) {
-                if (k == trace_guard.nudges.len) {
-                    return .{ .r = .zero, .geod = geod, .captured = true, .escaped = false };
-                }
-                const f: T = .promote(1.0 + trace_guard.nudges[k]);
-                geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, A.mult(alpha, f), A.mult(beta, f));
-            }
+            const geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, alpha, beta);
             const res = geod.traceToAngle(self.metric, .promote(std.math.pi / 2.0), .{});
+            // kerrz returns a NaN radius for the rare ray it cannot trace
+            // (an elliptic integral outside its domain); count it as captured.
+            const traced = std.math.isFinite(res.r.x);
             return .{
                 .r = res.r,
                 .geod = geod,
-                .captured = res.status == .event_horizon or res.status == .infinity,
+                .captured = !traced or res.status == .event_horizon or res.status == .infinity,
                 .escaped = res.status == .infinity,
+                .res = res,
             };
+        }
+
+        /// Redshift and emission angle for the disc emitter at the crossing
+        /// of `hit`: Keplerian outside the ISCO (closed form, `emission`),
+        /// plunging inside it (kerrz). cos theta_e = g sqrt(Q) / r holds for
+        /// both, because neither velocity has a theta component.
+        fn emissionAt(self: Self, hit: Hit) struct { g: T, cos_em: T } {
+            if (hit.r.x >= self.metric.isco.x) {
+                const em = self.emission(hit.r, hit.geod.lambda, hit.geod.eta);
+                return .{ .g = em.g, .cos_em = em.cos_em };
+            }
+            const g = kerrz.redshift.keplerianRedshiftAsymptotic(T, self.metric, hit.geod, hit.res);
+            return .{ .g = g, .cos_em = eval("g * sqrt(carter) / r", .{ .g = g, .carter = hit.geod.eta, .r = hit.r }) };
         }
 
         /// Redshift and emission angle for a Keplerian emitter at `r`, from
         /// the constants of motion (eqs. C21, C23): g = (E - Omega L) /
         /// (1 - Omega lambda), cos theta_e = g sqrt(Q) / r.
-        fn emission(self: Self, r: T, lambda: T, eta: T) struct { g: T, cos_em: T } {
+        fn emission(self: Self, r: T, lambda: T, carter: T) struct { g: T, cos_em: T } {
             const orb = disc.Orbit(T).init(r, self.a);
-            const g = A.div(orb.energyFactor(), A.sub(.one, A.mult(orb.omega, lambda)));
-            const cos_em = A.div(A.mult(g, A.sqrt(eta)), r);
+            const g = eval("ef / (1 - omega * lambda)", .{ .ef = orb.energyFactor(), .omega = orb.omega, .lambda = lambda });
+            const cos_em = eval("g * sqrt(carter) / r", .{ .g = g, .carter = carter, .r = r });
             return .{ .g = g, .cos_em = cos_em };
         }
     };
@@ -275,11 +324,11 @@ fn outerSamples(
         const r_val = opts.r_break * @exp(u * log_span);
         const r: T = .promote(r_val);
         const dr = r_val * log_span * 0.5 * w[ir];
-        const eta = A.mult(A.sub(A.powi(r, 2), A.powi(s.a, 2)), A.powi(cos_i, 2));
+        const carter = eval("(r^2 - a^2) * cos_i^2", .{ .r = r, .a = s.a, .cos_i = cos_i });
         for (0..opts.n_theta) |j| {
             const phi = trapezoidAngle(j, opts.n_theta);
-            const lambda = A.mult(A.mult(r, .promote(@cos(phi))), sin_i).neg();
-            const em = s.emission(r, lambda, eta);
+            const lambda = eval("-(r * cos(phi) * sin_i)", .{ .r = r, .phi = phi, .sin_i = sin_i });
+            const em = s.emission(r, lambda, carter);
             out[k] = .{
                 .weight = A.mult(cos_i, .promote(r_val * dr * dphi)),
                 .r = r,
@@ -293,14 +342,19 @@ fn outerSamples(
     }
 }
 
+/// Number of samples `traceImage` returns for `opts` (n_theta image angles,
+/// each with the strong-field and weak-field samples).
 pub fn sampleCount(opts: Options) usize {
-    return opts.n_theta * (opts.n_rho + opts.n_outer);
+    return opts.n_theta * (strongCount(opts) + opts.n_outer);
 }
 
-/// B1: boundary-fitted image-plane samples. Caller owns the returned slice.
+/// Boundary-fitted image-plane samples. Caller owns the returned slice.
 ///
 /// `a`, `incl` (radians) and `r_in` may carry derivative slots; `r_in` is
-/// usually `disc.iscoRadius(T, a)`.
+/// usually `disc.iscoRadius(T, a)`, and must be when `opts.plunging` is set.
+///
+/// Layout: for each image angle, `n_plunge` plunging-panel samples (only with
+/// `opts.plunging`) then `n_rho` disc samples; then the weak-field samples.
 pub fn traceImage(
     comptime T: type,
     allocator: std.mem.Allocator,
@@ -311,6 +365,7 @@ pub fn traceImage(
 ) Error![]Sample(T) {
     const A = T.Algebra;
     try checkParameters(a.x, incl.x);
+    try checkOptions(opts);
 
     const s = Setup(T).init(a, incl, opts.observer_distance);
     const out = try allocator.alloc(Sample(T), sampleCount(opts));
@@ -323,11 +378,20 @@ pub fn traceImage(
     quadrature.gaussLegendre(x, w);
     const dtheta = 2.0 * std.math.pi / @as(f64, @floatFromInt(opts.n_theta));
 
+    const xp = try allocator.alloc(f64, if (opts.plunging) opts.n_plunge else 0);
+    defer allocator.free(xp);
+    const wp = try allocator.alloc(f64, xp.len);
+    defer allocator.free(wp);
+    if (opts.plunging) quadrature.gaussLegendre(xp, wp);
+
     const Ctx = struct {
         s: Setup(T),
         r_in: T,
+        r_lo: T,
         x: []const f64,
         w: []const f64,
+        xp: []const f64,
+        wp: []const f64,
         dtheta: f64,
         out: []Sample(T),
         opts: Options,
@@ -335,30 +399,38 @@ pub fn traceImage(
         /// Samples for image angles [start, end); each angle owns n_rho
         /// consecutive entries of `out`.
         fn run(c: @This(), start: usize, end: usize) Error!void {
+            const stride = strongCount(c.opts);
             for (start..end) |j| {
                 const theta = trapezoidAngle(j, c.opts.n_theta);
                 const rho_in = try contour(T, c.s, theta, c.r_in, c.opts.observer_distance);
                 const rho_out = try contour(T, c.s, theta, .promote(c.opts.r_break), c.opts.observer_distance);
-                const log_in = A.log(rho_in);
-                const log_span = A.sub(A.log(rho_out), log_in);
+                var k = j * stride;
+                if (c.opts.plunging) {
+                    const rho_lo = try contour(T, c.s, theta, c.r_lo, c.opts.observer_distance);
+                    c.panel(theta, rho_lo, rho_in, c.xp, c.wp, c.out[k .. k + c.opts.n_plunge]);
+                    k += c.opts.n_plunge;
+                }
+                c.panel(theta, rho_in, rho_out, c.x, c.w, c.out[k .. k + c.opts.n_rho]);
+            }
+        }
 
-                for (0..c.opts.n_rho) |i| {
-                    const u = 0.5 * (c.x[i] + 1);
-                    const rho = A.exp(A.add(log_in, A.mult(.promote(u), log_span)));
-                    // d alpha d beta = rho d rho d theta, with d rho = rho log_span du.
-                    const weight = A.mult(
-                        A.mult(A.powi(rho, 2), log_span),
-                        .promote(0.5 * c.w[i] * c.dtheta),
-                    );
-                    const ab = toImpact(T, rho, theta);
-                    const hit = c.s.cross(ab[0], ab[1]);
-                    const k = j * c.opts.n_rho + i;
-                    if (hit.captured) {
-                        c.out[k] = .{ .weight = .zero, .r = c.r_in, .g = .one, .cos_em = .one, .alpha = ab[0].x, .beta = ab[1].x };
-                    } else {
-                        const em = c.s.emission(hit.r, hit.geod.lambda, hit.geod.eta);
-                        c.out[k] = .{ .weight = weight, .r = hit.r, .g = em.g, .cos_em = em.cos_em, .alpha = ab[0].x, .beta = ab[1].x };
-                    }
+        /// Gauss-Legendre rule in log(rho) between two contours along one
+        /// image angle.
+        fn panel(c: @This(), theta: f64, rho_a: T, rho_b: T, nodes: []const f64, weights: []const f64, dest: []Sample(T)) void {
+            const log_a = A.log(rho_a);
+            const log_span = A.sub(A.log(rho_b), log_a);
+            for (dest, nodes, weights) |*o, xi, wi| {
+                const u = 0.5 * (xi + 1);
+                const rho = eval("exp(log_a + u * log_span)", .{ .log_a = log_a, .u = u, .log_span = log_span });
+                // d alpha d beta = rho d rho d theta, with d rho = rho log_span du.
+                const weight = eval("rho^2 * log_span * (0.5 * wi * dtheta)", .{ .rho = rho, .log_span = log_span, .wi = wi, .dtheta = c.dtheta });
+                const ab = toImpact(T, rho, theta);
+                const hit = c.s.cross(ab[0], ab[1]);
+                if (hit.captured) {
+                    o.* = .{ .weight = .zero, .r = c.r_in, .g = .one, .cos_em = .one, .alpha = ab[0].x, .beta = ab[1].x };
+                } else {
+                    const em = c.s.emissionAt(hit);
+                    o.* = .{ .weight = weight, .r = hit.r, .g = em.g, .cos_em = em.cos_em, .alpha = ab[0].x, .beta = ab[1].x };
                 }
             }
         }
@@ -366,18 +438,23 @@ pub fn traceImage(
     try parallel.forRange(Error, opts.n_threads, opts.n_theta, Ctx{
         .s = s,
         .r_in = r_in,
+        .r_lo = plungeInnerRadius(T, s.metric, opts),
         .x = x,
         .w = w,
+        .xp = xp,
+        .wp = wp,
         .dtheta = dtheta,
         .out = out,
         .opts = opts,
     }, Ctx.run);
-    const k = opts.n_theta * opts.n_rho;
+    const k = opts.n_theta * strongCount(opts);
 
     try outerSamples(T, allocator, s, out[k..], opts);
     return out;
 }
 
+/// Resolution of the fixed polar pixel grid (B2), the independent check
+/// on `traceImage`.
 pub const PixelOptions = struct {
     n_theta: usize = 512,
     n_rho: usize = 1024,
@@ -386,7 +463,7 @@ pub const PixelOptions = struct {
     base: Options = .{},
 };
 
-/// B2: fixed polar pixel grid (midpoint rule in log(rho) and theta), keeping
+/// Fixed polar pixel grid (midpoint rule in log(rho) and theta), keeping
 /// rays whose first equatorial crossing lies in [r_in, r_break]. Values only.
 /// Caller owns the returned slice; unused entries are dropped.
 pub fn tracePixels(
@@ -397,6 +474,7 @@ pub fn tracePixels(
     opts: PixelOptions,
 ) Error![]Sample(D0) {
     try checkParameters(a, incl);
+    try checkOptions(opts.base);
     const base = opts.base;
     const s = Setup(D0).init(.promote(a), .promote(incl), base.observer_distance);
 
@@ -408,6 +486,7 @@ pub fn tracePixels(
 
     var list: std.ArrayList(Sample(D0)) = .empty;
     errdefer list.deinit(allocator);
+    const r_min = if (base.plunging) plungeInnerRadius(D0, s.metric, base).x else r_in;
 
     for (0..opts.n_theta) |j| {
         const theta = trapezoidAngle(j, opts.n_theta);
@@ -415,8 +494,8 @@ pub fn tracePixels(
             const rho = opts.rho_min * @exp(dlog * (@as(f64, @floatFromInt(i)) + 0.5));
             const ab = toImpact(D0, .promote(rho), theta);
             const hit = s.cross(ab[0], ab[1]);
-            if (hit.captured or hit.r.x < r_in or hit.r.x >= base.r_break) continue;
-            const em = s.emission(hit.r, hit.geod.lambda, hit.geod.eta);
+            if (hit.captured or hit.r.x < r_min or hit.r.x >= base.r_break) continue;
+            const em = s.emissionAt(hit);
             try list.append(allocator, .{
                 .weight = .promote(rho * rho * dlog * dtheta),
                 .r = hit.r,
@@ -446,12 +525,11 @@ fn deg(x: f64) f64 {
 
 /// Observed bolometric flux proxy: sum w g^4 ftilde_0(r) (isotropic).
 fn bolometric(comptime T: type, samples: []const Sample(T), a: T, r_in: T) T {
-    const A = T.Algebra;
     var sum: T = .zero;
     for (samples) |smp| {
         if (smp.weight.x == 0) continue;
         const f = disc.fluxNoReturn(T, smp.r, a, r_in, .zero);
-        sum = A.add(sum, A.mult(smp.weight, A.mult(A.powi(smp.g, 4), f)));
+        sum = eval("sum + w * (g^4 * f)", .{ .sum = sum, .w = smp.weight, .g = smp.g, .f = f });
     }
     return sum;
 }
@@ -514,7 +592,7 @@ test "weak-lensing projected area" {
     }
 }
 
-test "B1 agrees with B2 and converges" {
+test "boundary-fitted image agrees with the pixel grid and converges" {
     for ([_][2]f64{ .{ 0.9, 30 }, .{ 0.9, 75 }, .{ -0.5, 60 }, .{ 0.998, 65.5 } }) |p| {
         const a: D0 = .promote(p[0]);
         const incl: D0 = .promote(deg(p[1]));
@@ -564,5 +642,77 @@ test "bolometric derivatives match finite differences" {
         const d_i = (try F.eval(p[0], deg(p[1]) + h, opts) - try F.eval(p[0], deg(p[1]) - h, opts)) / (2 * h);
         try testing.expectApproxEqRel(d_a, v.dx[0], 2e-6);
         try testing.expectApproxEqRel(d_i, v.dx[1], 2e-6);
+    }
+}
+
+/// Plunging-region proxy: sum w g^4 h(r) over samples inside the ISCO, with
+/// a test emissivity h = r^-3 that stays finite down to the horizon.
+fn plungeProxy(comptime T: type, samples: []const Sample(T), r_isco: f64) T {
+    var sum: T = .zero;
+    for (samples) |smp| {
+        if (smp.weight.x == 0 or smp.r.x >= r_isco) continue;
+        sum = eval("sum + w * (g^4 * (1 / r^3))", .{ .sum = sum, .w = smp.weight, .g = smp.g, .r = smp.r });
+    }
+    return sum;
+}
+
+test "plunging panel converges and agrees with the pixel grid" {
+    for ([_][2]f64{ .{ 0.9, 30 }, .{ -0.5, 60 }, .{ 0.1, 85 } }) |p| {
+        const a: D0 = .promote(p[0]);
+        const incl: D0 = .promote(deg(p[1]));
+        const r_in = disc.iscoRadius(D0, a);
+        // Default plunging-panel resolution; the near edge-on case needs it.
+        const o: Options = .{ .plunging = true, .n_rho = 8, .n_outer = 2 };
+        const fine: Options = .{ .plunging = true, .n_theta = 256, .n_plunge = 96, .n_rho = 8, .n_outer = 2 };
+        const b1 = try traceImage(D0, testing.allocator, a, incl, r_in, o);
+        defer testing.allocator.free(b1);
+        const b1f = try traceImage(D0, testing.allocator, a, incl, r_in, fine);
+        defer testing.allocator.free(b1f);
+        const b2 = try tracePixels(testing.allocator, a.x, incl.x, r_in.x, .{ .base = o, .n_theta = 512, .n_rho = 1024, .rho_min = 1.0 });
+        defer testing.allocator.free(b2);
+
+        // Every plunging-panel sample lands between r_lo and r_in.
+        const stride = o.n_plunge + o.n_rho;
+        const r_lo = (1 + o.horizon_offset) * kerrz.KerrMetric(D0).init(.one, a).horizon_radius.x;
+        for (0..o.n_theta) |j| for (b1[j * stride .. j * stride + o.n_plunge]) |smp| {
+            try testing.expect(smp.weight.x > 0 and smp.r.x > r_lo and smp.r.x < r_in.x);
+        };
+
+        const v1 = plungeProxy(D0, b1, r_in.x).x;
+        const v1f = plungeProxy(D0, b1f, r_in.x).x;
+        const v2 = plungeProxy(D0, b2, r_in.x).x;
+        // Boundary-fitted grid: spectral convergence (1e-9 at moderate
+        // inclination, 3e-5 at 85 deg). Pixel grid: first order in the pixel
+        // size at the panel edges.
+        try testing.expectApproxEqRel(v1f, v1, 1e-4);
+        try testing.expectApproxEqRel(v1, v2, 3e-3);
+    }
+}
+
+test "plunging panel derivatives match finite differences" {
+    const D2 = kerrz.DualNumber(f64, 2);
+    const opts: Options = .{ .plunging = true, .n_theta = 48, .n_plunge = 32, .n_rho = 4, .n_outer = 2 };
+    for ([_][2]f64{ .{ 0.6, 45 }, .{ -0.3, 70 } }) |p| {
+        const a = D2.promote(p[0]).diff(0);
+        const incl = D2.promote(deg(p[1])).diff(1);
+        const r_in = disc.iscoRadius(D2, a);
+        const smp = try traceImage(D2, testing.allocator, a, incl, r_in, opts);
+        defer testing.allocator.free(smp);
+        const v = plungeProxy(D2, smp, r_in.x);
+
+        const F = struct {
+            fn eval(av: f64, iv: f64, o: Options) !f64 {
+                const aa: D0 = .promote(av);
+                const rin = disc.iscoRadius(D0, aa);
+                const s = try traceImage(D0, testing.allocator, aa, .promote(iv), rin, o);
+                defer testing.allocator.free(s);
+                return plungeProxy(D0, s, rin.x).x;
+            }
+        };
+        const h = 3e-4;
+        const d_a = (try F.eval(p[0] + h, deg(p[1]), opts) - try F.eval(p[0] - h, deg(p[1]), opts)) / (2 * h);
+        const d_i = (try F.eval(p[0], deg(p[1]) + h, opts) - try F.eval(p[0], deg(p[1]) - h, opts)) / (2 * h);
+        try testing.expectApproxEqRel(d_a, v.dx[0], 1e-5);
+        try testing.expectApproxEqRel(d_i, v.dx[1], 1e-5);
     }
 }

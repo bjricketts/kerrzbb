@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+/// Most threads `forRange` uses.
 pub const max_threads = 64;
 
 /// Number of threads to use for `requested` (0 means one per CPU).
@@ -32,9 +33,8 @@ pub fn forRange(
         }
     };
 
-    var results: [max_threads](E!void) = undefined;
-    var threads: [max_threads]?std.Thread = .{null} ** max_threads;
-    for (0..n) |k| results[k] = {};
+    var results: [max_threads](E!void) = @splat({});
+    var threads: [max_threads]?std.Thread = @splat(null);
 
     for (1..n) |k| {
         const start = count * k / n;
@@ -50,6 +50,9 @@ pub fn forRange(
     for (0..n) |k| try results[k];
 }
 
+// ---------------------------------------------------------------------------
+// Tests
+
 test "forRange covers the range once and propagates errors" {
     const Ctx = struct {
         hits: []std.atomic.Value(u32),
@@ -61,8 +64,7 @@ test "forRange covers the range once and propagates errors" {
             }
         }
     };
-    var hits: [1000]std.atomic.Value(u32) = undefined;
-    for (&hits) |*h| h.* = .init(0);
+    var hits: [1000]std.atomic.Value(u32) = @splat(.init(0));
     try forRange(error{Boom}, 7, hits.len, Ctx{ .hits = &hits, .fail_at = std.math.maxInt(usize) }, Ctx.f);
     for (hits) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
     try std.testing.expectError(error.Boom, forRange(error{Boom}, 4, hits.len, Ctx{ .hits = &hits, .fail_at = 900 }, Ctx.f));

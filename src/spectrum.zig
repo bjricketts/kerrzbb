@@ -1,23 +1,41 @@
-//! Observed photon spectrum (stage C of PLAN.md), Li et al. (2005) eq. (15):
+//! The observed photon spectrum, Li et al. (2005) eq. (15):
 //!
-//!     N(E) = norm N0 (E/keV)^2 sum_k w_k Upsilon_k / (exp[mu E / (g_k ftilde_k^{1/4})] - 1)
+//!     N(E) = norm N0 E^2 sum_k w_k Upsilon_k / (exp[mu E / (g_k ftilde_k^{1/4})] - 1),
 //!
-//! integrated over energy bins with a Gauss-Legendre rule, in
-//! photons cm^-2 s^-1 per bin (the XSPEC convention).
+//! a sum of diluted blackbodies, one per image-plane sample k (weight w_k,
+//! redshift g_k, emitted flux ftilde_k, limb darkening Upsilon_k), integrated
+//! over energy bins in photons cm^-2 s^-1 per bin (the XSPEC convention).
 //!
-//! Derivatives: the ray tracing only depends on (a, i, r_in), so it is run
-//! with a three-slot dual and the result is mapped onto the caller's slots by
-//! the chain rule. Mass, accretion rate, distance, fcol, eta and norm enter
-//! analytically.
+//! Derivatives: the ray tracing depends only on (a, i, r_in), so it runs
+//! with three derivative slots and the results are mapped onto the caller's
+//! slots by the chain rule (`lift`). Mass, accretion rate, distance, fcol,
+//! eta, norm and the plunging parameters enter analytically.
+//!
+//! Layout:
+//! - spectrum.zig: parameters, checks, and `Spectrum.initCached`, which runs
+//!   the pipeline;
+//! - spectrum/emission.zig: what each sample emits (the flux model);
+//! - spectrum/energy.zig: the blackbody sums over energy;
+//! - spectrum/cache.zig: the cache of ray-traced geometry and kernels.
 
 const std = @import("std");
 const kerrz = @import("kerrz");
 const constants = @import("constants.zig");
 const disc = @import("disc.zig");
 const image = @import("image.zig");
-const quadrature = @import("quadrature.zig");
 const returning = @import("returning.zig");
-const parallel = @import("parallel.zig");
+const plunge = @import("plunge.zig");
+const emission = @import("spectrum/emission.zig");
+const energy = @import("spectrum/energy.zig");
+const cache_mod = @import("spectrum/cache.zig");
+
+const EmissionModel = emission.EmissionModel;
+const solveProfile = emission.solveProfile;
+const Emitter = energy.Emitter;
+const mergeEmitters = energy.mergeEmitters;
+pub const Cache = cache_mod.Cache;
+const GeometryKey = cache_mod.GeometryKey;
+const KernelKey = cache_mod.KernelKey;
 
 const D0 = kerrz.DualNumber(f64, 0);
 const D3 = kerrz.DualNumber(f64, 3);
@@ -25,7 +43,8 @@ const D3 = kerrz.DualNumber(f64, 3);
 /// Model parameters, following XSPEC kerrbb where applicable.
 pub fn Params(comptime T: type) type {
     return struct {
-        /// Torque parameter eta >= 0 (eq. 2).
+        /// Torque parameter eta >= 0 (eq. 2). Must be 0 with `plunging`, where
+        /// it follows from delta_J.
         eta: T,
         /// Signed dimensionless spin, 1e-3 <= |a| <= 0.9999.
         a: T,
@@ -33,7 +52,9 @@ pub fn Params(comptime T: type) type {
         incl: T,
         /// Black hole mass in M_sun.
         mass: T,
-        /// Effective accretion rate Mdot_eff = (1 + eta) Mdot in 1e18 g/s.
+        /// Accretion rate in 1e18 g/s: kerrbb's effective rate
+        /// Mdot_eff = (1 + eta) Mdot, or with `plunging` the true rate Mdot
+        /// (as in fullkerr).
         mdot: T,
         /// Distance in kpc.
         distance: T,
@@ -47,14 +68,49 @@ pub fn Params(comptime T: type) type {
         limb_darkening: bool = false,
         /// Self-irradiation (kerrbb `rflag`), Appendix D.
         returning_radiation: bool = false,
+        /// Emission from inside the ISCO (see plunge.zig). Requires eta = 0
+        /// and r_in = null, and changes the meaning of `mdot` to the true
+        /// accretion rate. With returning radiation the plunging region also
+        /// irradiates the disc and is itself irradiated (returning.zig).
+        plunging: ?plunge.Parameters(T) = null,
     };
 }
 
+fn checkParams(comptime T: type, params: Params(T)) Error!void {
+    if (params.eta.x < 0 or params.mass.x <= 0 or params.mdot.x <= 0 or
+        params.distance.x <= 0 or params.fcol.x <= 0)
+        return Error.InvalidParameter;
+    if (params.plunging) |pp| {
+        if (!pp.valid() or params.eta.x != 0 or params.r_in != null)
+            return Error.InvalidParameter;
+    }
+}
+
+/// The plunging panel must end outside the end of the thermodynamic solution.
+fn checkPlungeOptions(comptime T: type, params: Params(T), opts: Options) Error!void {
+    if (params.plunging == null) return;
+    const po = opts.plunge;
+    if (!(po.alpha > 0 and po.n_steps >= 8 and po.end_offset > 0 and
+        opts.image.horizon_offset > po.end_offset)) return Error.InvalidOptions;
+    if (params.returning_radiation) {
+        const ro = opts.returning;
+        // The image's plunging panel must not start inside the kernel's
+        // inner nodes, where the returning flux would read as zero.
+        if (!(ro.n_inner >= 3 and ro.n_psi_inner >= 2 and ro.horizon_offset > 0.011 and
+            ro.horizon_offset > po.end_offset and opts.image.horizon_offset >= ro.horizon_offset))
+            return Error.InvalidOptions;
+    }
+}
+
+/// Numerical options of the whole model: image, returning radiation,
+/// plunging region and energy integration.
 pub const Options = struct {
     image: image.Options = .{},
     /// Grids for the returning-radiation kernel (used when
     /// `returning_radiation` is set).
     returning: returning.Options = .{},
+    /// Intra-ISCO thermodynamics (used when `Params.plunging` is set).
+    plunge: plunge.Options = .{},
     /// Threads for the ray tracing, the returning-radiation kernel and the
     /// energy sums (0: one per CPU). Overrides the sub-options' `n_threads`.
     n_threads: usize = 1,
@@ -74,25 +130,105 @@ pub const Options = struct {
     n_energy: usize = 4,
 };
 
+/// Errors of the spectrum: those of the image and the returning
+/// radiation, plus parameters the options cannot support.
 pub const Error = image.Error || returning.Error || error{
     InnerRadiusBelowIsco,
     InvalidParameter,
 };
 
-/// Per-sample quantities for the energy sums.
-fn Emitter(comptime T: type) type {
-    return struct {
-        /// norm N0 w Upsilon.
-        weight: T,
-        /// mu / (g ftilde^{1/4}) in keV^-1 (value only).
-        x0: f64,
-        /// d x0 / d theta_j.
-        dx0: [T.N]f64,
+/// Validate parameters against options and fill in the options that follow
+/// from the parameters (thread count, plunging panel and nodes).
+fn prepareOptions(comptime T: type, params: Params(T), opts_in: Options) Error!Options {
+    var opts = opts_in;
+    opts.image.n_threads = opts.n_threads;
+    opts.returning.n_threads = opts.n_threads;
+    try checkParams(T, params);
+    try checkPlungeOptions(T, params, opts);
+    opts.image.plunging = params.plunging != null;
+    opts.returning.plunging = params.plunging != null;
+    return opts;
+}
 
-        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
-            return lhs.x0 < rhs.x0;
+/// The ray tracing depends only on (a, i, r_in): it runs with three
+/// derivative slots, one each, when any derivative is wanted, and plain
+/// values otherwise. `lift` maps the results onto the caller's slots.
+fn GeometryType(comptime T: type) type {
+    return if (T.N == 0) D0 else D3;
+}
+
+/// The geometry parameters, each seeded in its own slot of G.
+fn Geometry(comptime G: type) type {
+    return struct {
+        a: G,
+        incl: G,
+        r_in: G,
+        /// Cache-key value of r_in (null: the ISCO).
+        r_in_key: ?f64,
+
+        fn init(comptime T: type, params: Params(T)) Error!@This() {
+            const a: G = if (G.N == 0) .promote(params.a.x) else G.promote(params.a.x).diff(0);
+            const incl: G = if (G.N == 0) .promote(params.incl.x) else G.promote(params.incl.x).diff(1);
+            const r_isco = disc.iscoRadius(G, a);
+            const r_in: G = if (params.r_in) |r| blk: {
+                if (r.x < r_isco.x) return Error.InnerRadiusBelowIsco;
+                break :blk if (G.N == 0) .promote(r.x) else G.promote(r.x).diff(2);
+            } else r_isco;
+            return .{ .a = a, .incl = incl, .r_in = r_in, .r_in_key = if (params.r_in) |r| r.x else null };
         }
     };
+}
+
+/// Image samples for `geom`, from `cache` if it holds them (then owned by
+/// the cache), else freshly traced (owned by the caller when there is no
+/// cache).
+fn cachedImage(
+    comptime G: type,
+    allocator: std.mem.Allocator,
+    cache: ?*Cache,
+    params: anytype,
+    geom: Geometry(G),
+    opts: Options,
+) Error![]image.Sample(G) {
+    const c = cache orelse return image.traceImage(G, allocator, geom.a, geom.incl, geom.r_in, opts.image);
+    // Keys ignore the thread count, which does not change results.
+    var key_opts = opts.image;
+    key_opts.n_threads = 0;
+    const key: GeometryKey = .{ .a = params.a.x, .incl = params.incl.x, .r_in = geom.r_in_key, .opts = key_opts };
+    const e = c.entries(G);
+    if (e.geometry) |g| if (std.meta.eql(g.key, key)) {
+        c.geometry_hits += 1;
+        return g.samples;
+    };
+    const fresh = try image.traceImage(G, c.allocator, geom.a, geom.incl, geom.r_in, opts.image);
+    if (e.geometry) |g| c.allocator.free(g.samples);
+    e.geometry = .{ .key = key, .samples = fresh };
+    return fresh;
+}
+
+/// The returning-radiation kernel for `geom`, from `cache` if it holds it,
+/// as for `cachedImage`. It depends on (a, r_in) and the emission law only.
+fn cachedKernel(
+    comptime G: type,
+    allocator: std.mem.Allocator,
+    cache: ?*Cache,
+    params: anytype,
+    geom: Geometry(G),
+    opts: Options,
+) Error!returning.Kernel(G) {
+    const c = cache orelse return returning.buildKernel(G, allocator, geom.a, geom.r_in, params.limb_darkening, opts.returning);
+    var key_opts = opts.returning;
+    key_opts.n_threads = 0;
+    const key: KernelKey = .{ .a = params.a.x, .r_in = geom.r_in_key, .limb_darkening = params.limb_darkening, .opts = key_opts };
+    const e = c.entries(G);
+    if (e.kernel) |k| if (std.meta.eql(k.key, key)) {
+        c.kernel_hits += 1;
+        return k.kernel;
+    };
+    const fresh = try returning.buildKernel(G, c.allocator, geom.a, geom.r_in, params.limb_darkening, opts.returning);
+    if (e.kernel) |k| k.kernel.deinit();
+    e.kernel = .{ .key = key, .kernel = fresh };
+    return fresh;
 }
 
 /// Map a quantity carrying (a, i, r_in) slots onto the caller's slots.
@@ -103,91 +239,6 @@ fn lift(comptime T: type, q: anytype, p: Params(T)) T {
         var d = q.dx[0] * p.a.dx[j] + q.dx[1] * p.incl.dx[j];
         if (p.r_in) |r| d += q.dx[2] * r.dx[j];
         out.dx[j] = d;
-    }
-    return out;
-}
-
-/// Cache of the ray-traced geometry (image samples) and the
-/// returning-radiation kernel. Neither depends on the mass, accretion rate,
-/// distance, fcol, eta or norm, so fits that vary only those skip the ray
-/// tracing. Not thread-safe: use one cache per thread.
-pub const Cache = struct {
-    allocator: std.mem.Allocator,
-    plain: Entries(D0) = .{},
-    dual: Entries(D3) = .{},
-    /// Number of lookups served from the cache (for diagnostics).
-    geometry_hits: usize = 0,
-    kernel_hits: usize = 0,
-
-    pub fn init(allocator: std.mem.Allocator) Cache {
-        return .{ .allocator = allocator };
-    }
-
-    pub fn deinit(self: *Cache) void {
-        self.plain.clear(self.allocator);
-        self.dual.clear(self.allocator);
-    }
-
-    fn entries(self: *Cache, comptime G: type) *Entries(G) {
-        return if (G == D0) &self.plain else &self.dual;
-    }
-};
-
-const GeometryKey = struct {
-    a: f64,
-    incl: f64,
-    r_in: ?f64,
-    opts: image.Options,
-};
-
-const KernelKey = struct {
-    a: f64,
-    r_in: ?f64,
-    limb_darkening: bool,
-    opts: returning.Options,
-};
-
-fn Entries(comptime G: type) type {
-    return struct {
-        const Self = @This();
-        geometry: ?struct { key: GeometryKey, samples: []image.Sample(G) } = null,
-        kernel: ?struct { key: KernelKey, kernel: returning.Kernel(G) } = null,
-
-        fn clear(self: *Self, allocator: std.mem.Allocator) void {
-            if (self.geometry) |g| allocator.free(g.samples);
-            if (self.kernel) |k| k.kernel.deinit();
-            self.* = .{};
-        }
-    };
-}
-
-/// Merge runs of emitters (sorted by x0) whose x0 agree to `tol`, keeping the
-/// summed weight and the weight-averaged x0 and d x0. Returns the new length.
-fn mergeEmitters(comptime T: type, em: []Emitter(T), tol: f64) usize {
-    if (tol <= 0 or em.len == 0) return em.len;
-    const A = T.Algebra;
-    var out: usize = 0;
-    var i: usize = 0;
-    while (i < em.len) {
-        var acc = em[i];
-        var w_sum = em[i].weight.x;
-        var wx = w_sum * em[i].x0;
-        var wd: [T.N]f64 = undefined;
-        inline for (0..T.N) |k| wd[k] = w_sum * em[i].dx0[k];
-        const limit = em[i].x0 * (1 + tol);
-        var j = i + 1;
-        while (j < em.len and em[j].x0 <= limit) : (j += 1) {
-            const w = em[j].weight.x;
-            acc.weight = A.add(acc.weight, em[j].weight);
-            w_sum += w;
-            wx += w * em[j].x0;
-            inline for (0..T.N) |k| wd[k] += w * em[j].dx0[k];
-        }
-        acc.x0 = wx / w_sum;
-        inline for (0..T.N) |k| acc.dx0[k] = wd[k] / w_sum;
-        em[out] = acc;
-        out += 1;
-        i = j;
     }
     return out;
 }
@@ -215,85 +266,42 @@ pub fn Spectrum(comptime T: type) type {
         }
 
         /// As `init`, reusing (and filling) `cache` for the ray tracing.
+        ///
+        /// Steps: validate and complete the options; set up the geometry
+        /// parameters (a, i, r_in) with their own derivative slots; trace the
+        /// image (or reuse it); with returning radiation, build the kernel (or
+        /// reuse it) and solve for the flux profile; turn the samples into
+        /// emitters.
         pub fn initCached(
             allocator: std.mem.Allocator,
             params: Params(T),
             opts_in: Options,
             cache: ?*Cache,
         ) Error!Self {
-            var opts = opts_in;
-            opts.image.n_threads = opts.n_threads;
-            opts.returning.n_threads = opts.n_threads;
-            if (params.eta.x < 0 or params.mass.x <= 0 or params.mdot.x <= 0 or
-                params.distance.x <= 0 or params.fcol.x <= 0)
-                return Error.InvalidParameter;
+            const opts = try prepareOptions(T, params, opts_in);
+            const G = GeometryType(T);
+            const geom = try Geometry(G).init(T, params);
 
-            // Geometry with slots (a, i, r_in), or plain values.
-            const G = if (T.N == 0) D0 else D3;
-            const a_g: G = if (T.N == 0) .promote(params.a.x) else G.promote(params.a.x).diff(0);
-            const i_g: G = if (T.N == 0) .promote(params.incl.x) else G.promote(params.incl.x).diff(1);
-            const r_ms_g = disc.iscoRadius(G, a_g);
-            const r_in_g: G = if (params.r_in) |r| blk: {
-                if (r.x < r_ms_g.x) return Error.InnerRadiusBelowIsco;
-                break :blk if (T.N == 0) .promote(r.x) else G.promote(r.x).diff(2);
-            } else r_ms_g;
-
-            // Keys ignore the thread count, which does not change results.
-            var image_key_opts = opts.image;
-            image_key_opts.n_threads = 0;
-            var kernel_key_opts = opts.returning;
-            kernel_key_opts.n_threads = 0;
-            const r_in_key: ?f64 = if (params.r_in) |r| r.x else null;
-
-            const samples: []image.Sample(G) = blk: {
-                const key: GeometryKey = .{ .a = params.a.x, .incl = params.incl.x, .r_in = r_in_key, .opts = image_key_opts };
-                if (cache) |c| {
-                    const e = c.entries(G);
-                    if (e.geometry) |g| if (std.meta.eql(g.key, key)) {
-                        c.geometry_hits += 1;
-                        break :blk g.samples;
-                    };
-                    const fresh = try image.traceImage(G, c.allocator, a_g, i_g, r_in_g, opts.image);
-                    if (e.geometry) |g| c.allocator.free(g.samples);
-                    e.geometry = .{ .key = key, .samples = fresh };
-                    break :blk fresh;
-                }
-                break :blk try image.traceImage(G, allocator, a_g, i_g, r_in_g, opts.image);
-            };
+            const samples = try cachedImage(G, allocator, cache, params, geom, opts);
             defer if (cache == null) allocator.free(samples);
 
-            const r_in = params.r_in orelse lift(T, r_in_g, params);
-
-            // Self-irradiation: the kernel depends on (a, r_in) only, so it is
-            // built with the geometry slots and lifted onto T.
+            const r_in = params.r_in orelse lift(T, geom.r_in, params);
             var profile: ?returning.Profile(T) = null;
             defer if (profile) |pr| pr.deinit();
             if (params.returning_radiation) {
-                const kernel_g: returning.Kernel(G) = blk: {
-                    const key: KernelKey = .{ .a = params.a.x, .r_in = r_in_key, .limb_darkening = params.limb_darkening, .opts = kernel_key_opts };
-                    if (cache) |c| {
-                        const e = c.entries(G);
-                        if (e.kernel) |k| if (std.meta.eql(k.key, key)) {
-                            c.kernel_hits += 1;
-                            break :blk k.kernel;
-                        };
-                        const fresh = try returning.buildKernel(G, c.allocator, a_g, r_in_g, params.limb_darkening, opts.returning);
-                        if (e.kernel) |k| k.kernel.deinit();
-                        e.kernel = .{ .key = key, .kernel = fresh };
-                        break :blk fresh;
-                    }
-                    break :blk try returning.buildKernel(G, allocator, a_g, r_in_g, params.limb_darkening, opts.returning);
-                };
+                const kernel_g = try cachedKernel(G, allocator, cache, params, geom, opts);
                 defer if (cache == null) kernel_g.deinit();
+                // The kernel carries the geometry slots; lift it onto T.
                 const Lift = struct {
                     p: Params(T),
+                    /// Lift a kernel entry onto T.
                     pub fn apply(self: @This(), q: G) T {
                         return lift(T, q, self.p);
                     }
                 };
                 const kernel = try kernel_g.convert(T, allocator, Lift{ .p = params });
                 defer kernel.deinit();
-                profile = try returning.solve(T, allocator, kernel, params.eta);
+                profile = try solveProfile(T, allocator, params, kernel, r_in, opts.plunge);
             }
             return fromSamples(G, allocator, params, opts, samples, r_in, profile);
         }
@@ -311,32 +319,22 @@ pub fn Spectrum(comptime T: type) type {
             r_in: T,
             profile: ?returning.Profile(T),
         ) Error!Self {
-            const A = T.Algebra;
-            const n0 = A.mult(params.norm, constants.normalisation(T, params.fcol, params.mass, params.distance));
-            const mu = constants.temperatureScale(T, params.fcol, params.mdot, params.mass);
+            const model = try EmissionModel(T).init(allocator, params, r_in, profile, opts.plunge);
+            defer model.deinit();
 
             const emitters = try allocator.alloc(Emitter(T), samples.len);
             errdefer allocator.free(emitters);
             var n_emit: usize = 0;
             for (samples) |smp| {
                 if (smp.weight.x == 0) continue;
-                const r = lift(T, smp.r, params);
-                const f = if (profile) |pr| pr.flux(r) else disc.fluxNoReturn(T, r, params.a, r_in, params.eta);
-                if (!(f.x > 0)) continue;
-                const g = lift(T, smp.g, params);
-                const tau = A.mult(g, A.sqrt(A.sqrt(f)));
-                const upsilon: T = if (params.limb_darkening)
-                    A.add(.promote(0.5), A.mult(.promote(0.75), lift(T, smp.cos_em, params)))
-                else
-                    .one;
-                const x0 = A.div(mu, tau);
-                var e: Emitter(T) = .{
-                    .weight = A.mult(n0, A.mult(lift(T, smp.weight, params), upsilon)),
-                    .x0 = x0.x,
-                    .dx0 = undefined,
-                };
-                inline for (0..T.N) |j| e.dx0[j] = x0.dx[j];
-                emitters[n_emit] = e;
+                const em = model.emitter(
+                    lift(T, smp.weight, params),
+                    lift(T, smp.r, params),
+                    lift(T, smp.g, params),
+                    lift(T, smp.cos_em, params),
+                ) orelse continue;
+                const x0 = em.x0;
+                emitters[n_emit] = .{ .weight = em.weight, .x0 = x0.x, .dx0 = x0.dx };
                 n_emit += 1;
             }
             std.mem.sort(Emitter(T), emitters[0..n_emit], {}, Emitter(T).lessThan);
@@ -358,143 +356,23 @@ pub fn Spectrum(comptime T: type) type {
         /// Differential photon spectrum N(E) in photons keV^-1 cm^-2 s^-1,
         /// with E in keV.
         pub fn density(self: Self, E: f64) T {
-            var out: T = .zero;
-            for (self.emitters) |e| {
-                const x = e.x0 * E;
-                if (x > 700) break;
-                const em1 = std.math.expm1(x);
-                const b = 1 / em1;
-                // d b / dx = -e^x / (e^x - 1)^2
-                const db = -(em1 + 1) * b * b;
-                out.x += e.weight.x * b;
-                inline for (0..T.N) |j| {
-                    out.dx[j] += e.weight.dx[j] * b + e.weight.x * db * E * e.dx0[j];
-                }
-            }
-            out.x *= E * E;
-            inline for (0..T.N) |j| out.dx[j] *= E * E;
-            return out;
+            return self.set().density(E);
         }
 
         /// Photon flux per energy bin (photons cm^-2 s^-1), written to `out`
         /// (length edges.len - 1), with an n-point Gauss-Legendre rule per bin.
         pub fn binned(self: Self, edges: []const f64, out: []T, n_energy: usize) error{OutOfMemory}!void {
-            std.debug.assert(out.len + 1 == edges.len);
-            std.debug.assert(n_energy <= 32);
-            const h = self.grid_step;
-            const u_lo = @log(edges[0]) - 2 * h;
-            const u_hi = @log(edges[edges.len - 1]) + 2 * h;
-            const n_grid: usize = @as(usize, @intFromFloat(@ceil((u_hi - u_lo) / h))) + 1;
-            if (self.energy_grid and 2 * n_grid < out.len * n_energy) {
-                return self.binnedGrid(edges, out, n_energy, u_lo, n_grid);
-            }
-
-            var xg: [32]f64 = undefined;
-            var wg: [32]f64 = undefined;
-            quadrature.gaussLegendre(xg[0..n_energy], wg[0..n_energy]);
-            const Ctx = struct {
-                spec: Self,
-                edges: []const f64,
-                out: []T,
-                xg: []const f64,
-                wg: []const f64,
-                fn run(c: @This(), start: usize, end: usize) error{}!void {
-                    for (start..end) |ib| {
-                        const lo = c.edges[ib];
-                        const hi = c.edges[ib + 1];
-                        var acc: T = .zero;
-                        for (c.xg, c.wg) |xm, wm| {
-                            const E = 0.5 * (hi - lo) * xm + 0.5 * (hi + lo);
-                            const d = c.spec.density(E);
-                            const wE = 0.5 * (hi - lo) * wm;
-                            acc.x += wE * d.x;
-                            inline for (0..T.N) |j| acc.dx[j] += wE * d.dx[j];
-                        }
-                        c.out[ib] = acc;
-                    }
-                }
-            };
-            parallel.forRange(error{}, self.n_threads, out.len, Ctx{
-                .spec = self,
-                .edges = edges,
-                .out = out,
-                .xg = xg[0..n_energy],
-                .wg = wg[0..n_energy],
-            }, Ctx.run) catch unreachable;
+            return self.set().binned(edges, out, n_energy);
         }
 
-        /// Energy sums on a uniform grid in u = ln E (step `grid_step`),
-        /// then per-bin Gauss-Legendre on a cubic interpolation of ln N(u)
-        /// and of d ln N / d theta_j. ln N is smooth in u even in the Wien
-        /// tail, where it is close to -x0 e^u.
-        fn binnedGrid(
-            self: Self,
-            edges: []const f64,
-            out: []T,
-            n_energy: usize,
-            u_lo: f64,
-            n_grid: usize,
-        ) error{OutOfMemory}!void {
-            const h = self.grid_step;
-            const Node = struct { log_n: f64, rel: [T.N]f64 };
-            const nodes = try self.allocator.alloc(Node, n_grid);
-            defer self.allocator.free(nodes);
-
-            const GridCtx = struct {
-                spec: Self,
-                nodes: []Node,
-                u_lo: f64,
-                h: f64,
-                fn run(c: @This(), start: usize, end: usize) error{}!void {
-                    for (start..end) |k| {
-                        const E = @exp(c.u_lo + c.h * @as(f64, @floatFromInt(k)));
-                        const d = c.spec.density(E);
-                        var node: Node = .{ .log_n = @log(@max(d.x, std.math.floatMin(f64))), .rel = undefined };
-                        inline for (0..T.N) |j| node.rel[j] = if (d.x > 0) d.dx[j] / d.x else 0;
-                        c.nodes[k] = node;
-                    }
-                }
+        fn set(self: Self) energy.EmitterSet(T) {
+            return .{
+                .allocator = self.allocator,
+                .emitters = self.emitters,
+                .n_threads = self.n_threads,
+                .energy_grid = self.energy_grid,
+                .grid_step = self.grid_step,
             };
-            parallel.forRange(error{}, self.n_threads, n_grid, GridCtx{
-                .spec = self,
-                .nodes = nodes,
-                .u_lo = u_lo,
-                .h = h,
-            }, GridCtx.run) catch unreachable;
-
-            var xg: [32]f64 = undefined;
-            var wg: [32]f64 = undefined;
-            quadrature.gaussLegendre(xg[0..n_energy], wg[0..n_energy]);
-            for (out, 0..) |*bin, ib| {
-                const lo = edges[ib];
-                const hi = edges[ib + 1];
-                var acc: T = .zero;
-                for (xg[0..n_energy], wg[0..n_energy]) |xm, wm| {
-                    const E = 0.5 * (hi - lo) * xm + 0.5 * (hi + lo);
-                    const t = (@log(E) - u_lo) / h;
-                    // Four-point Lagrange stencil k0 .. k0 + 3 around t.
-                    const k0: usize = @min(@as(usize, @intFromFloat(@floor(t))) -| 1, n_grid - 4);
-                    const s = t - @as(f64, @floatFromInt(k0));
-                    const l = [4]f64{
-                        -(s - 1) * (s - 2) * (s - 3) / 6,
-                        s * (s - 2) * (s - 3) / 2,
-                        -s * (s - 1) * (s - 3) / 2,
-                        s * (s - 1) * (s - 2) / 6,
-                    };
-                    var log_n: f64 = 0;
-                    var rel: [T.N]f64 = .{0} ** T.N;
-                    inline for (0..4) |q| {
-                        const node = nodes[k0 + q];
-                        log_n += l[q] * node.log_n;
-                        inline for (0..T.N) |j| rel[j] += l[q] * node.rel[j];
-                    }
-                    const n_e = @exp(log_n);
-                    const wE = 0.5 * (hi - lo) * wm;
-                    acc.x += wE * n_e;
-                    inline for (0..T.N) |j| acc.dx[j] += wE * n_e * rel[j];
-                }
-                bin.* = acc;
-            }
         }
     };
 }
@@ -525,22 +403,17 @@ pub const ImageSample = extern struct {
     x0: f64,
 };
 
-/// The B1 image-plane samples for `params`, with each sample's contribution
+/// The image-plane samples (`image.traceImage`) for `params`, with each sample's contribution
 /// to N(E). The caller owns the returned slice. Samples are ordered as in
-/// `image.traceImage`: n_theta x n_rho strong-field samples, then n_outer x
-/// n_theta weak-field ones.
+/// `image.traceImage`: n_theta x (n_plunge + n_rho) strong-field samples (no
+/// plunging panel unless `params.plunging` is set), then n_outer x n_theta
+/// weak-field ones.
 pub fn imageSamples(
     allocator: std.mem.Allocator,
     params: Params(D0),
     opts_in: Options,
 ) Error![]ImageSample {
-    const A = D0.Algebra;
-    var opts = opts_in;
-    opts.image.n_threads = opts.n_threads;
-    opts.returning.n_threads = opts.n_threads;
-    if (params.eta.x < 0 or params.mass.x <= 0 or params.mdot.x <= 0 or
-        params.distance.x <= 0 or params.fcol.x <= 0)
-        return Error.InvalidParameter;
+    const opts = try prepareOptions(D0, params, opts_in);
 
     const r_ms = disc.iscoRadius(D0, params.a);
     const r_in: D0 = if (params.r_in) |r| blk: {
@@ -556,11 +429,11 @@ pub fn imageSamples(
     if (params.returning_radiation) {
         const kernel = try returning.buildKernel(D0, allocator, params.a, r_in, params.limb_darkening, opts.returning);
         defer kernel.deinit();
-        profile = try returning.solve(D0, allocator, kernel, params.eta);
+        profile = try solveProfile(D0, allocator, params, kernel, r_in, opts.plunge);
     }
 
-    const n0 = A.mult(params.norm, constants.normalisation(D0, params.fcol, params.mass, params.distance));
-    const mu = constants.temperatureScale(D0, params.fcol, params.mdot, params.mass);
+    const model = try EmissionModel(D0).init(allocator, params, r_in, profile, opts.plunge);
+    defer model.deinit();
 
     const out = try allocator.alloc(ImageSample, samples.len);
     for (samples, out) |smp, *o| {
@@ -576,16 +449,16 @@ pub fn imageSamples(
             .x0 = std.math.inf(f64),
         };
         if (smp.weight.x == 0) continue;
-        const f = if (profile) |pr| pr.flux(smp.r) else disc.fluxNoReturn(D0, smp.r, params.a, r_in, params.eta);
-        o.flux = f.x;
-        if (!(f.x > 0)) continue;
-        const upsilon: f64 = if (params.limb_darkening) 0.5 + 0.75 * smp.cos_em.x else 1.0;
-        o.weight = n0.x * smp.weight.x * upsilon;
-        o.x0 = mu.x / (smp.g.x * @sqrt(@sqrt(f.x)));
+        o.flux = model.flux(smp.r).x;
+        const em = model.emitter(smp.weight, smp.r, smp.g, smp.cos_em) orelse continue;
+        o.weight = em.weight.x;
+        o.x0 = em.x0.x;
     }
     return out;
 }
 
+/// Photon flux per energy bin (photons cm^-2 s^-1) between `edges` (keV),
+/// without a cache: the one-call form of `Spectrum`.
 pub fn photonFlux(
     comptime T: type,
     allocator: std.mem.Allocator,
@@ -601,6 +474,12 @@ pub fn photonFlux(
 
 // ---------------------------------------------------------------------------
 // Tests
+
+test {
+    _ = emission;
+    _ = energy;
+    _ = cache_mod;
+}
 
 const testing = std.testing;
 
@@ -656,7 +535,7 @@ test "total photon flux matches the analytic Planck integral" {
 test "multi-temperature slope N ~ E^-2/3 between T_out and T_max" {
     const p = defaultParams(D0);
     const edges = [_]f64{ 1.0e-3, 1.001e-3, 2.0e-3, 2.002e-3 };
-    var out: [3]D0 = undefined;
+    var out: [3]D0 = @splat(.zero);
     try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image });
     const n1 = out[0].x / 1e-6;
     const n2 = out[2].x / 2e-6;
@@ -666,8 +545,8 @@ test "multi-temperature slope N ~ E^-2/3 between T_out and T_max" {
 
 test "limb darkening brightens low and dims high inclinations" {
     const edges = [_]f64{ 0.5, 5.0 };
-    var iso: [1]D0 = undefined;
-    var ld: [1]D0 = undefined;
+    var iso: [1]D0 = @splat(.zero);
+    var ld: [1]D0 = @splat(.zero);
     inline for (.{ 20.0, 80.0 }, .{ true, false }) |i_deg, brighter| {
         var p = defaultParams(D0);
         p.incl = .promote(std.math.degreesToRadians(i_deg));
@@ -689,20 +568,26 @@ test "spectrum derivatives match finite differences for every parameter" {
 
     const Build = struct {
         fn params(comptime T: type, v: [N]f64, seed: bool) Params(T) {
-            var s: [N]T = undefined;
+            var s: [N]T = @splat(.zero);
             inline for (0..N) |j| {
                 s[j] = .promote(v[j]);
                 if (T.N > 0 and seed) s[j].dx[j % @max(T.N, 1)] = 1;
             }
             return .{
-                .eta = s[0], .a = s[1], .incl = s[2], .mass = s[3],
-                .mdot = s[4], .distance = s[5], .fcol = s[6], .norm = s[7],
+                .eta = s[0],
+                .a = s[1],
+                .incl = s[2],
+                .mass = s[3],
+                .mdot = s[4],
+                .distance = s[5],
+                .fcol = s[6],
+                .norm = s[7],
                 .limb_darkening = true,
             };
         }
     };
 
-    var dual_out: [n_bins]D = undefined;
+    var dual_out: [n_bins]D = @splat(.zero);
     try photonFlux(D, testing.allocator, Build.params(D, values, true), &edges, &dual_out, .{ .image = test_image });
 
     for (0..N) |j| {
@@ -710,8 +595,8 @@ test "spectrum derivatives match finite differences for every parameter" {
         var vm = values;
         vp[j] += steps[j] * @max(1.0, @abs(values[j]));
         vm[j] -= steps[j] * @max(1.0, @abs(values[j]));
-        var op: [n_bins]D0 = undefined;
-        var om: [n_bins]D0 = undefined;
+        var op: [n_bins]D0 = @splat(.zero);
+        var om: [n_bins]D0 = @splat(.zero);
         try photonFlux(D0, testing.allocator, Build.params(D0, vp, false), &edges, &op, .{ .image = test_image });
         try photonFlux(D0, testing.allocator, Build.params(D0, vm, false), &edges, &om, .{ .image = test_image });
         for (0..n_bins) |b| {
@@ -785,4 +670,165 @@ test "image samples reproduce the spectrum and carry image-plane coordinates" {
             try testing.expect(@sqrt(s.alpha * s.alpha + s.beta * s.beta) < 1.01 * test_image.r_break);
         }
     }
+}
+
+fn plungingParams(comptime T: type) Params(T) {
+    var p = defaultParams(T);
+    p.a = .promote(0.3);
+    p.plunging = .{
+        .delta_j = .promote(0.05),
+        .fcol_isco = .promote(2.0),
+        .xi = .promote(0.5),
+    };
+    return p;
+}
+
+test "plunging with zero stress reproduces kerrbb with eta = 0" {
+    const edges = [_]f64{ 0.05, 0.3, 1.0, 3.0, 8.0, 20.0 };
+    var ref: [edges.len - 1]D0 = @splat(.zero);
+    var out: [edges.len - 1]D0 = @splat(.zero);
+    var p = plungingParams(D0);
+    p.plunging.?.delta_j = .zero;
+    try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image });
+    p.plunging = null;
+    try photonFlux(D0, testing.allocator, p, &edges, &ref, .{ .image = test_image });
+    for (ref, out) |r, o| try testing.expectApproxEqRel(r.x, o.x, 1e-13);
+}
+
+test "outside the ISCO, plunging mode is kerrbb with eta(delta_J) and Mdot_eff" {
+    const p = plungingParams(D0);
+    const r_isco = disc.iscoRadius(D0, p.a);
+    var opts: Options = .{ .image = test_image };
+    opts.image.plunging = true;
+    const all = try image.traceImage(D0, testing.allocator, p.a, p.incl, r_isco, opts.image);
+    defer testing.allocator.free(all);
+    var outside: std.ArrayList(image.Sample(D0)) = .empty;
+    defer outside.deinit(testing.allocator);
+    for (all) |s| if (s.r.x >= r_isco.x) try outside.append(testing.allocator, s);
+    try testing.expect(outside.items.len < all.len);
+
+    const eta = disc.etaFromDeltaJ(D0, p.a, p.plunging.?.delta_j);
+    var kbb = p;
+    kbb.plunging = null;
+    kbb.eta = eta;
+    kbb.mdot = .promote((1 + eta.x) * p.mdot.x);
+
+    const s_pl = try Spectrum(D0).fromSamples(D0, testing.allocator, p, opts, outside.items, r_isco, null);
+    defer s_pl.deinit();
+    const s_kbb = try Spectrum(D0).fromSamples(D0, testing.allocator, kbb, opts, outside.items, r_isco, null);
+    defer s_kbb.deinit();
+    const s_all = try Spectrum(D0).fromSamples(D0, testing.allocator, p, opts, all, r_isco, null);
+    defer s_all.deinit();
+    for ([_]f64{ 0.1, 1.0, 3.0, 10.0 }) |E| {
+        try testing.expectApproxEqRel(s_kbb.density(E).x, s_pl.density(E).x, 1e-12);
+        // The plunging region adds flux, most of it at high energy.
+        try testing.expect(s_all.density(E).x > s_pl.density(E).x);
+    }
+    const gain_lo = s_all.density(0.1).x / s_pl.density(0.1).x - 1;
+    const gain_hi = s_all.density(10.0).x / s_pl.density(10.0).x - 1;
+    try testing.expect(gain_hi > 10 * gain_lo);
+}
+
+test "plunging spectrum derivatives match finite differences for every parameter" {
+    const N = 10;
+    const D = kerrz.DualNumber(f64, N);
+    const edges = [_]f64{ 0.1, 0.5, 2.0, 6.0, 15.0 };
+    const n_bins = edges.len - 1;
+    const base = plungingParams(D0);
+    const pp = base.plunging.?;
+    const values = [N]f64{
+        base.a.x,     base.incl.x,    base.mass.x, base.mdot.x, base.distance.x, base.fcol.x, 1.3,
+        pp.delta_j.x, pp.fcol_isco.x, pp.xi.x,
+    };
+    const steps = [N]f64{ 3e-4, 3e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4 };
+
+    const Build = struct {
+        fn params(comptime T: type, v: [N]f64, seed: bool) Params(T) {
+            var s: [N]T = @splat(.zero);
+            inline for (0..N) |j| {
+                s[j] = .promote(v[j]);
+                if (T.N > 0 and seed) s[j].dx[j % @max(T.N, 1)] = 1;
+            }
+            return .{
+                .eta = .zero,
+                .a = s[0],
+                .incl = s[1],
+                .mass = s[2],
+                .mdot = s[3],
+                .distance = s[4],
+                .fcol = s[5],
+                .norm = s[6],
+                .limb_darkening = true,
+                .plunging = .{ .delta_j = s[7], .fcol_isco = s[8], .xi = s[9] },
+            };
+        }
+    };
+
+    var dual_out: [n_bins]D = @splat(.zero);
+    try photonFlux(D, testing.allocator, Build.params(D, values, true), &edges, &dual_out, .{ .image = test_image });
+
+    for (0..N) |j| {
+        var vp = values;
+        var vm = values;
+        vp[j] += steps[j] * @max(1.0, @abs(values[j]));
+        vm[j] -= steps[j] * @max(1.0, @abs(values[j]));
+        var op: [n_bins]D0 = @splat(.zero);
+        var om: [n_bins]D0 = @splat(.zero);
+        try photonFlux(D0, testing.allocator, Build.params(D0, vp, false), &edges, &op, .{ .image = test_image });
+        try photonFlux(D0, testing.allocator, Build.params(D0, vm, false), &edges, &om, .{ .image = test_image });
+        for (0..n_bins) |b| {
+            const fd = (op[b].x - om[b].x) / (vp[j] - vm[j]);
+            const scale = @max(@abs(fd), 1e-6 * dual_out[b].x);
+            testing.expectApproxEqAbs(fd, dual_out[b].dx[j], 1e-5 * scale + 1e-12) catch |e| {
+                std.debug.print("parameter {d}, bin {d}: fd {e} dual {e}\n", .{ j, b, fd, dual_out[b].dx[j] });
+                return e;
+            };
+        }
+    }
+}
+
+test "invalid plunging combinations are rejected" {
+    const edges = [_]f64{ 1.0, 2.0 };
+    var out: [1]D0 = @splat(.zero);
+    var p = plungingParams(D0);
+    p.eta = .promote(0.1);
+    try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
+    p = plungingParams(D0);
+    p.r_in = .promote(10.0);
+    try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
+    p = plungingParams(D0);
+    p.returning_radiation = true;
+    // The plunging region's kernel panel must end outside the intra-ISCO solution.
+    try testing.expectError(Error.InvalidOptions, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .returning = .{ .horizon_offset = 0.004 } }));
+    p = plungingParams(D0);
+    p.plunging.?.delta_j = .promote(-0.01);
+    try testing.expectError(Error.InvalidParameter, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image }));
+    p = plungingParams(D0);
+    try testing.expectError(Error.InvalidOptions, photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .plunge = .{ .end_offset = 0.05 } }));
+}
+
+test "plunging with zero stress and no irradiation of the plunging gas is kerrbb with rflag" {
+    // delta_J = 0: no intrinsic emission inside the ISCO, eta = 0, Mdot_eff =
+    // Mdot. Without irradiation of the plunging gas nothing comes from inside
+    // the ISCO, so the spectrum is kerrbb's with returning radiation.
+    const edges = [_]f64{ 0.1, 0.5, 2.0, 6.0, 15.0 };
+    var p = plungingParams(D0);
+    p.plunging.?.delta_j = .zero;
+    p.returning_radiation = true;
+    p.limb_darkening = true;
+    const ret: returning.Options = .{ .n_radii = 16, .n_psi = 16, .n_chi = 8, .n_inner = 8, .n_psi_inner = 8, .irradiate_plunging = false };
+    var out: [4]D0 = @splat(.zero);
+    try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .returning = ret });
+    var q = p;
+    q.plunging = null;
+    var ref: [4]D0 = @splat(.zero);
+    try photonFlux(D0, testing.allocator, q, &edges, &ref, .{ .image = test_image, .returning = ret });
+    for (ref, out) |r, o| try testing.expectApproxEqRel(r.x, o.x, 1e-12);
+
+    // With irradiation, the plunging gas re-emits returning radiation even at
+    // delta_J = 0, so the spectrum rises.
+    var with = ret;
+    with.irradiate_plunging = true;
+    try photonFlux(D0, testing.allocator, p, &edges, &out, .{ .image = test_image, .returning = with });
+    for (ref, out) |r, o| try testing.expect(o.x > r.x);
 }

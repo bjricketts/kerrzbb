@@ -7,9 +7,13 @@
 
 const std = @import("std");
 const kerrz = @import("kerrz");
+const eval = @import("expr.zig").eval;
 
 /// Circular equatorial (Keplerian) orbit quantities at radius `r`
-/// (Bardeen, Press & Teukolsky 1972; Page & Thorne 1974).
+/// (Bardeen, Press & Teukolsky 1972; Page & Thorne 1974), with x = sqrt(r):
+///
+///     Omega = 1 / (x^3 + a),
+///     E = (x^3 - 2x + a) / D,    L = (x^4 - 2a x + a^2) / D,    D = x^(3/2) sqrt(x^3 - 3x + 2a).
 pub fn Orbit(comptime T: type) type {
     const A = T.Algebra;
     return struct {
@@ -27,45 +31,26 @@ pub fn Orbit(comptime T: type) type {
         pub fn init(r: T, a: T) Self {
             const sr = A.sqrt(r);
             const r32 = A.mult(r, sr);
-            const r34 = A.sqrt(r32);
-            const denom = A.mult(
-                r34,
-                A.sqrt(A.add(
-                    A.sub(r32, A.mult(.promote(3), sr)),
-                    A.mult(.promote(2), a),
-                )),
-            );
-            const energy = A.div(
-                A.add(A.sub(r32, A.mult(.promote(2), sr)), a),
-                denom,
-            );
-            const ang_mom = A.div(
-                A.add(
-                    A.sub(A.powi(r, 2), A.mult(A.mult(.promote(2), a), sr)),
-                    A.powi(a, 2),
-                ),
-                denom,
-            );
+            const v = .{ .r = r, .a = a, .sr = sr, .r32 = r32 };
+            const denom = eval("sqrt(r32) * sqrt(r32 - 3 * sr + 2 * a)", v);
             return .{
                 .r = r,
                 .a = a,
-                .omega = A.div(.one, A.add(r32, a)),
-                .energy = energy,
-                .ang_mom = ang_mom,
+                .omega = eval("1 / (r32 + a)", v),
+                .energy = eval("(r32 - 2 * sr + a) / d", .{ .r32 = r32, .sr = sr, .a = a, .d = denom }),
+                .ang_mom = eval("(r^2 - 2 * a * sr + a^2) / d", .{ .r = r, .sr = sr, .a = a, .d = denom }),
             };
         }
 
         /// dOmega/dr.
         pub fn dOmegaDr(self: Self) T {
-            const sr = A.sqrt(self.r);
-            const denom = A.add(A.mult(self.r, sr), self.a);
-            return A.div(A.mult(.promote(-1.5), sr), A.powi(denom, 2));
+            return eval("-1.5 * sr / (r * sr + a)^2", .{ .sr = A.sqrt(self.r), .r = self.r, .a = self.a });
         }
 
         /// E - Omega L (= chi / Gamma), the factor relating the photon energy
         /// at infinity to the energy in the disc frame (eq. C21).
         pub fn energyFactor(self: Self) T {
-            return A.sub(self.energy, A.mult(self.omega, self.ang_mom));
+            return eval("s.energy - s.omega * s.ang_mom", .{ .s = self });
         }
     };
 }
@@ -77,16 +62,40 @@ pub fn Orbit(comptime T: type) type {
 /// smooth through a = 0. Differentiating kerrz's closed form directly gives
 /// d r_ms / da = 0 at a = 0 because of the sign(a) sqrt(...) branch.
 pub fn iscoRadius(comptime T: type, a: T) T {
-    const A = T.Algebra;
     const r0 = kerrz.KerrMetric(D0).init(.one, .promote(a.x)).isco.x;
     const r: T = .promote(r0);
-    const sr = A.sqrt(r);
-    const F = A.sub(
-        A.add(A.sub(A.powi(r, 2), A.mult(.promote(6), r)), A.mult(A.mult(.promote(8), a), sr)),
-        A.mult(.promote(3), A.powi(a, 2)),
-    );
+    const F = eval("r^2 - 6 * r + 8 * a * sqrt(r) - 3 * a^2", .{ .r = r, .a = a });
     const dF_dr = 2 * r0 - 6 + 4 * a.x / @sqrt(r0);
-    return A.sub(r, A.div(F, .promote(dF_dr)));
+    return eval("r - F / dF_dr", .{ .r = r, .F = F, .dF_dr = dF_dr });
+}
+
+/// Roots x_i of x^3 - 3x + 2a = 0 and the coefficients
+/// 3 (x_i - a)^2 / (2 x_i (x_i - x_j)(x_i - x_k)) of the log(x - x_i) terms in
+/// Page & Thorne (1974) eq. (15n).
+fn PageThorneRoots(comptime T: type) type {
+    return struct {
+        roots: [3]T,
+        coeffs: [3]T,
+
+        fn init(a: T) @This() {
+            const v = .{ .psi = eval("acos(a) / 3", .{ .a = a }), .third = std.math.pi / 3.0 };
+            const roots = [3]T{
+                eval("2 * cos(psi - third)", v),
+                eval("2 * cos(psi + third)", v),
+                eval("-2 * cos(psi)", v),
+            };
+            var coeffs: [3]T = @splat(.zero);
+            inline for (0..3) |i| {
+                const xi = roots[i];
+                const xj = roots[(i + 1) % 3];
+                const xk = roots[(i + 2) % 3];
+                // (x_i - a)^2 / x_i rewritten with x_i^3 - 3 x_i + 2a = 0 as
+                // x_i (x_i^2 - 1)^2 / 4, which is regular at a = 0 (x_i = 0).
+                coeffs[i] = eval("0.75 * (xi * (xi^2 - 1)^2) / ((xi - xj) * (xi - xk))", .{ .xi = xi, .xj = xj, .xk = xk });
+            }
+            return .{ .roots = roots, .coeffs = coeffs };
+        }
+    };
 }
 
 /// The Page & Thorne (1974) function f(r) (their eq. 15n), defined in Li et
@@ -98,68 +107,74 @@ pub fn pageThorneF(comptime T: type, r: T, a: T, r_in: T) T {
     const A = T.Algebra;
     const x = A.sqrt(r);
     const x0 = A.sqrt(r_in);
+    const pt = PageThorneRoots(T).init(a);
 
-    // Roots of x^3 - 3x + 2a = 0.
-    const psi = A.div(A.acos(a), .promote(3));
-    const third = std.math.pi / 3.0;
-    const roots = [3]T{
-        A.mult(.promote(2), A.cos(A.sub(psi, .promote(third)))),
-        A.mult(.promote(2), A.cos(A.add(psi, .promote(third)))),
-        A.mult(.promote(-2), A.cos(psi)),
-    };
-
-    var bracket = A.sub(
-        A.sub(x, x0),
-        A.mult(A.mult(.promote(1.5), a), A.log(A.div(x, x0))),
-    );
-
-    inline for (0..3) |i| {
-        const xi = roots[i];
-        const xj = roots[(i + 1) % 3];
-        const xk = roots[(i + 2) % 3];
-        // (x_i - a)^2 / x_i rewritten with x_i^3 - 3 x_i + 2a = 0 as
-        // x_i (x_i^2 - 1)^2 / 4, which is regular at a = 0 (x_i = 0).
-        const numer = A.mult(
-            .promote(0.75),
-            A.mult(xi, A.powi(A.sub(A.powi(xi, 2), .one), 2)),
-        );
-        const denom = A.mult(A.sub(xi, xj), A.sub(xi, xk));
-        const log_term = A.log(A.div(A.sub(x, xi), A.sub(x0, xi)));
-        bracket = A.sub(bracket, A.mult(A.div(numer, denom), log_term));
+    var bracket = eval("x - x0 - 1.5 * a * log(x / x0)", .{ .x = x, .x0 = x0, .a = a });
+    inline for (pt.roots, pt.coeffs) |x_i, c_i| {
+        bracket = eval("bracket - c_i * log((x - x_i) / (x0 - x_i))", .{ .bracket = bracket, .c_i = c_i, .x = x, .x0 = x0, .x_i = x_i });
     }
-
-    const x2 = A.powi(x, 2);
-    const cubic = A.add(
-        A.sub(A.powi(x, 3), A.mult(.promote(3), x)),
-        A.mult(.promote(2), a),
-    );
-    return A.div(A.mult(.promote(1.5), bracket), A.mult(x2, cubic));
+    return eval("1.5 * bracket / (x^2 * (x^3 - 3 * x + 2 * a))", .{ .bracket = bracket, .x = x, .a = a });
 }
 
 /// Dimensionless emitted flux ftilde_0(r) = 8 pi F0 / (3 Mdot_eff) of eq. (13),
 /// without returning radiation (eq. D11). `eta` is the torque parameter of
 /// eq. (2) and Mdot_eff = (1 + eta) Mdot. Large-r limits: r^-3 for eta = 0 and
 /// r^-7/2 for eta -> infinity.
+///
+///     ftilde_0(r) = (2/3) [ f(r) / r + eta T(r) ] / (1 + eta),
+///     T(r) = [(1 - E_in) (E - Omega L)_in / Omega_in] (-dOmega/dr) / [r (E - Omega L)^2],
+///
+/// where f is `pageThorneF` (the zero-torque disc) and T(r) carries the work
+/// done by the torque at the inner edge.
 pub fn fluxNoReturn(comptime T: type, r: T, a: T, r_in: T, eta: T) T {
-    const A = T.Algebra;
     const orb = Orbit(T).init(r, a);
     const f = pageThorneF(T, r, a, r_in);
-    const accretion = A.div(f, r);
 
+    // T(r): the torque term.
     const orb_in = Orbit(T).init(r_in, a);
-    const eps_in = A.sub(.one, orb_in.energy);
-    const torque = A.div(
-        A.mult(
-            A.div(A.mult(eps_in, orb_in.energyFactor()), orb_in.omega),
-            orb.dOmegaDr().neg(),
-        ),
-        A.mult(r, A.powi(orb.energyFactor(), 2)),
-    );
+    const torque = eval("(1 - in.energy) * ef_in / in.omega * -dodr / (r * ef^2)", .{
+        .in = orb_in,
+        .ef_in = orb_in.energyFactor(),
+        .dodr = orb.dOmegaDr(),
+        .r = r,
+        .ef = orb.energyFactor(),
+    });
 
-    return A.div(
-        A.mult(.promote(2.0 / 3.0), A.add(accretion, A.mult(eta, torque))),
-        A.add(.one, eta),
-    );
+    return eval("2.0 / 3.0 * (f / r + eta * torque) / (1 + eta)", .{ .f = f, .r = r, .eta = eta, .torque = torque });
+}
+
+/// Torque parameter eta (eq. 2) equivalent to the ISCO stress parameter
+/// delta_J of Mummery et al. (2024, fullkerr), for a disc with r_in = r_ms.
+///
+/// Outside the ISCO, fullkerr's temperature profile is Page-Thorne with the
+/// boundary term (1 - delta_J) j0 x_I / x, where j0 x_I is the Page-Thorne
+/// bracket at the ISCO without its lower-limit terms,
+///
+///     j0 x_I = x_I - (3a/2) ln x_I - sum_i c_i ln(x_I - x_i).
+///
+/// That is the torque term of eq. (D11) with
+///
+///     eta = delta_J j0 x_I Omega_I / [(1 - E_I)(E_I - Omega_I L_I)],
+///
+/// and with kerrbb's Mdot_eff = (1 + eta) Mdot, where Mdot is fullkerr's
+/// (true) accretion rate. The map is linear in delta_J but depends on the spin
+/// (eta / delta_J = 6.69 at a = 0, 11.6 at 0.9, 37.8 at 0.998).
+pub fn etaFromDeltaJ(comptime T: type, a: T, delta_j: T) T {
+    const A = T.Algebra;
+    const r_isco = iscoRadius(T, a);
+    const x = A.sqrt(r_isco);
+    const pt = PageThorneRoots(T).init(a);
+    var j0_x = eval("x - 1.5 * a * log(x)", .{ .x = x, .a = a });
+    inline for (pt.roots, pt.coeffs) |x_i, c_i| {
+        j0_x = eval("j0_x - c_i * log(x - x_i)", .{ .j0_x = j0_x, .c_i = c_i, .x = x, .x_i = x_i });
+    }
+    const orb = Orbit(T).init(r_isco, a);
+    return eval("delta_j * j0_x * orb.omega / ((1 - orb.energy) * ef)", .{
+        .delta_j = delta_j,
+        .j0_x = j0_x,
+        .orb = orb,
+        .ef = orb.energyFactor(),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -170,8 +185,8 @@ const D0 = kerrz.DualNumber(f64, 0);
 const D1 = kerrz.DualNumber(f64, 1);
 
 fn gl(comptime n: usize) struct { x: [n]f64, w: [n]f64 } {
-    var x: [n]f64 = undefined;
-    var w: [n]f64 = undefined;
+    var x: [n]f64 = @splat(0);
+    var w: [n]f64 = @splat(0);
     quadrature.gaussLegendre(&x, &w);
     return .{ .x = x, .w = w };
 }
@@ -293,5 +308,66 @@ test "ISCO derivative is smooth through a = 0" {
         const fd = (iscoRadius(D0, .promote(av + h)).x - iscoRadius(D0, .promote(av - h)).x) / (2 * h);
         try std.testing.expectApproxEqRel(kerrz.KerrMetric(D0).init(.one, .promote(av)).isco.x, r.x, 1e-12);
         try std.testing.expectApproxEqRel(fd, r.dx[0], 1e-6);
+    }
+}
+
+/// fullkerr's (Mummery et al. 2024) temperature-profile shape outside the
+/// ISCO, transcribed from `Tconstants` and `kT_fk` in fullkerr.f90: kT^4 is
+/// proportional to Mdot times this.
+fn fullkerrFlux(r: f64, a: f64, delta_j: f64) f64 {
+    const pi = std.math.pi;
+    const xa = 2 * @cos(std.math.acos(-a) / 3);
+    const xb = 2 * @cos(std.math.acos(-a) / 3 - 2.0 * pi / 3.0);
+    const xg = 2 * @cos(std.math.acos(-a) / 3 - 4.0 * pi / 3.0);
+    const C = struct {
+        fn c(aa: f64, xx: f64) f64 {
+            return (2 * xx - aa * (1 + xx * xx)) / (2 * (1 - xx * xx));
+        }
+    };
+    const br = struct {
+        fn f(aa: f64, x: f64, q: [3]f64) f64 {
+            var s: f64 = 1 - 3 * aa / (2 * x) * @log(x);
+            for (q) |xx| s += C.c(aa, xx) / x * @log(x - xx);
+            return s;
+        }
+    };
+    const roots = [3]f64{ xa, xb, xg };
+    const xI = @sqrt(iscoRadius(D0, .promote(a)).x);
+    const j0 = br.f(a, xI, roots);
+    const x = @sqrt(r);
+    return std.math.pow(f64, r, -3) * (br.f(a, x, roots) - (1 - delta_j) * j0 * xI / x) /
+        (1 - 3 / (x * x) + 2 * a / (x * x * x));
+}
+
+test "delta_J map reproduces fullkerr's profile outside the ISCO" {
+    // (1 + eta) ftilde_0 equals fullkerr's profile shape (both are
+    // normalised to the true accretion rate) at every radius.
+    for ([_]f64{ -0.9, 0.0, 0.5, 0.9, 0.998 }) |a| {
+        const r_isco = iscoRadius(D0, .promote(a));
+        for ([_]f64{ 0.0, 0.01, 0.05, 0.3 }) |dj| {
+            const eta = etaFromDeltaJ(D0, .promote(a), .promote(dj)).x;
+            for ([_]f64{ 1.001, 1.1, 2, 10, 1e2, 1e4 }) |fac| {
+                const r = fac * r_isco.x;
+                const ours = (1 + eta) * fluxNoReturn(D0, .promote(r), .promote(a), r_isco, .promote(eta)).x;
+                try std.testing.expectApproxEqRel(fullkerrFlux(r, a, dj), ours, 1e-9);
+            }
+        }
+    }
+}
+
+test "delta_J map derivatives match finite differences" {
+    const D2 = kerrz.DualNumber(f64, 2);
+    for ([_]f64{ -0.5, 0.0, 0.7, 0.99 }) |a_val| {
+        const a = D2.promote(a_val).diff(0);
+        const dj = D2.promote(0.05).diff(1);
+        const eta = etaFromDeltaJ(D2, a, dj);
+        const h = 1e-6;
+        const F = struct {
+            fn eval(av: f64, dv: f64) f64 {
+                return etaFromDeltaJ(D0, .promote(av), .promote(dv)).x;
+            }
+        };
+        try std.testing.expectApproxEqRel((F.eval(a_val + h, 0.05) - F.eval(a_val - h, 0.05)) / (2 * h), eta.dx[0], 1e-6);
+        try std.testing.expectApproxEqRel(eta.x / 0.05, eta.dx[1], 1e-12);
     }
 }

@@ -102,7 +102,7 @@ Output: weighted samples such that `∫dΩ̃_obs h(r, g, cosθ) ≈ Σ_k w_k h(r
 - Planck term in an overflow-safe form: `1/expm1(x)`, with a cutoff for x > 700 that is also well defined for dual numbers.
 - `norm` multiplies the result.
 
-### 3.7 `kerrbb.zig`: top level
+### 3.7 `kerrzbb.zig`: top level
 - A `Params(T)` struct and an `eval(T, params, energy_edges, out)` function.
 - A cache keyed on (a, i) for stage B and on (a, lflag) for the returning kernel.
 - Threading through the kerrz `ThreadPool`, over radii and over absorbing radii.
@@ -156,7 +156,7 @@ Candidates are listed in Q3: a C ABI for an XSPEC local model, a Python ctypes w
   - **Noise in crossing radii.** Crossing radii carry about 1e-6 relative noise at r ~ 1e4, and about 1e-4 above i ≈ 88°.
   - **Precision loss above r ~ 1e5.** Crossings lose relative accuracy: 3e-4 at 1e6 and 5e-3 at 1e7.
   - **Assertion failure.** For extreme rays, `potentials.determineCase` can fail its assertion `r1.isReal()`. In release builds that assertion is undefined behaviour.
-  - **Two root-solver failures (found 2026-09-28, worked around in kerrzbb).** Both abort MCMC runs.
+  - **Root-solver failures (found 2026-09-28; now handled in kerrz, see Status below).** They aborted MCMC runs.
     - **Cancellation in the resolvent cubic.**
       - **Location:** `rootsOfRadialPotential`, in the branch where the discriminant is negative.
       - **Mechanism:** w+ = cbrt(−Q/2 + sqrt(P³/27 + Q²/4)) cancels when Q > 0 and |P|³ ≪ Q². When the sum rounds to 0, all four roots are NaN, and `assert(a2 > 0)` in `radialCache_case_IV` fails.
@@ -171,12 +171,11 @@ Candidates are listed in Q3: a C ABI for an XSPEC local model, a Python ctypes w
       - **Mechanism:** a backward ray starting inside the ergosphere with near-zero energy at infinity has huge η and λ, so the roots span ±1e6. If it also starts almost at a turning point, rounding puts r above r3. Then x1² > 1 + √ε, beyond kerrz's clamp, and `assert(|x1| <= 1)` in `radialCache_case_I` fails.
       - **Example:** a = 0.94322, r_a = 1.99651, η = 1.22e10, λ = −1.24e6, x1² − 1 = 3.5e-7.
       - **Proper fix, in kerrz:** a relative tolerance in `clampRoundingErrors`, or treating r beyond a turning point as that turning point.
-  - **Workaround in kerrzbb:** `src/trace_guard.zig` provides `unsafe(a, η, λ, r)`.
-    - **What it checks:** resolvent cancellation and non-finite roots; the case classification of `determineCase`, without its assertions; and every precondition `radialCache` asserts, each with a margin: |x1| ≤ 1 (I), |x2| ≤ 1 (II), k < 1 and |x3| < 1 (III), a2 > 0 and 0 < g0 < 1 (IV).
-    - **How often it triggers:** a few rays in 1.4e5 per kernel at most spins, 1e-3 at a = 0.998. Spectra are unchanged (bitwise) against the previous guard wherever that one did not crash.
-    - **What callers do:** flagged rays are moved by a relative 1e-9 … 1e-3 in ψ (returning kernel) or in image radius (image plane). A ray that no nudge clears is dropped.
-    - **Tests:** regression tests build the kernel at both failing spins.
-    - **Smoothness:** the spectrum is smooth in a across the first failing spin (relative second differences ~3e-11 at h = 1e-6).
+  - **Status (2026-12-03): handled in kerrz; `src/trace_guard.zig` removed.**
+    - **What kerrz does now:** `radialCache_case_I` clamps |x1| to 1; elliptic integrals return NaN when their preconditions fail (kerrzbb drops rays with a non-finite crossing radius); the resolvent handles w+ = 0.
+    - **Evidence:** with the guard switched off, 720 parameter sets (600 random, 120 at |a| = 0.98–0.9999 and i = 70–89°; about 5e4 rays the guard flagged) ran without a failure in ReleaseSafe. Spectra changed by at most 1e-9 and Jacobians by at most 4e-6.
+    - **Tests:** regression tests still build the kernel at the three failing spins.
+    - **Still unclamped in kerrz (asserts only):** |x2| <= 1 (case II), |x3| < 1 (III), a2 > 0 and 0 < g0 < 1 (IV), xi0 > 0 in the resolvent. None fired in the scans; in ReleaseFast a failure would be undefined behaviour.
 
 ## 7. Development setup
 - `build.zig.zon` points to `../kerrz` (a path dependency).
@@ -236,7 +235,7 @@ Candidates are listed in Q3: a C ABI for an XSPEC local model, a Python ctypes w
     2. **kerrzbb against the accurately integrated table at grid nodes:** η = 0 agrees to ≤ 0.08% everywhere, including the −0.035% constant offset. η = 1 shows the tail differences described above. Our binning is therefore consistent with the differential comparison.
     3. **Off-node spins** (0.9, 0.99, 0.998 in that run): XSPEC interpolates the spectra linearly between spin nodes. Doing the same linear interpolation between our own node spectra reproduces the XSPEC deviation: +7.5% against +7.9% for a = 0.9, i = 85°, η = 0; +2.0% against +2.5% at 30°; +1.3% against +1.7% for a = 0.998, i = 85°. The remainder is item 1.
   - The script's defaults now use the spin node values.
-- M4 is done: `src/kerrbb.zig`, the top-level interface that the C ABI and bindings will wrap.
+- M4 is done: `src/kerrzbb.zig`, the top-level interface that the C ABI and bindings will wrap.
   - `evaluate(allocator, Params, FreeSet, edges, flux, ?jacobian, Options)` works in plain f64 parameters in XSPEC units (i in degrees, Ṁ in 1e18 g/s, D in kpc).
     - `FreeSet` is an `EnumSet(Parameter)` over {eta, a, incl, mass, mdot, distance, fcol, norm, r_in}.
     - The Jacobian is row-major, with shape [bin][free parameter in enum order]. The inclination derivative is per degree.
@@ -302,7 +301,7 @@ Candidates are listed in Q3: a C ABI for an XSPEC local model, a Python ctypes w
     - with 8 free parameters: 1.64 s.
 - M6 is done: caching, threading and performance.
   - **Caching.** `spectrum.Cache` holds the image samples, keyed on (a, i, r_in, image options), and the returning-radiation kernel, keyed on (a, r_in, lflag, kernel options). Each is stored in both a plain-f64 and a three-slot-dual variant, and keys ignore the thread count.
-    - `kerrbb.Model` wraps the cache.
+    - `kerrzbb.Model` wraps the cache.
     - The C API has `kzbb_model_create`, `kzbb_model_evaluate` and `kzbb_model_destroy`.
     - The Python `KerrzBB` object now holds a model.
     - Julia has `KerrzBBCache`, and `KerrzBBModel` carries one.
@@ -367,3 +366,60 @@ Results:
   (a, i) grid would save only the 2-6 ms of tracing per new (a, i), costs 1e-4 to 1e-2 accuracy
   and exact derivatives, and applies to B1 as much as to CTF. Option: B1 64x48 is converged to
   <= 4e-7 except at high inclination and could be a faster default for i <~ 70 deg.
+
+## Plunging region (branch `plunging-region`, started 2026-12-01)
+
+Goal: emission from inside the ISCO, following fullkerr (Mummery et al. 2024, MNRAS 531, 366; Mummery et al. 2025, arXiv:2505.13119; code at github.com/andymummeryastro/fullkerr).
+
+- **Outside the ISCO nothing new is needed.** fullkerr's profile is Page–Thorne with boundary term (1 − δ_J) j0 x_I / x, which is eq. (D11) with η = δ_J j0 x_I Ω_I / [(1 − E_I)(E_I − Ω_I L_I)] and Ṁ_eff = (1 + η) Ṁ (`disc.etaFromDeltaJ`, checked against fullkerr's `kT_fk` to 1e-9).
+- **Kinematics and redshift come from kerrz.** `orbits.plungingFourVelocity` (Mummery & Balbus 2022) and `redshift.keplerianRedshiftAsymptotic`, which switches to it below `metric.isco`. kerrz's `TraceResult.velocity` returns the backward-trace tangent for r and θ, and `keplerianRedshift` compensates by negating the medium's u^r. Checked (outside the repo) against the closed form 1/(u^t − λu^φ − k_r u^r) on ~1e4 plunging rays, including ones that pass a radial turning point: agreement 1e-12. cos θ_e = g√Q/r holds inside the ISCO too (no θ velocity).
+- **B1 inner panel** (`image.Options.plunging`, `n_plunge`, `horizon_offset`): a second Gauss–Legendre panel in log ρ between the contour of r_lo = r₊(1 + 0.02) and the r_in contour. kerrz flags every crossing below 1.01 r₊ as captured, so r_lo must stay above that. With a test emissivity r⁻³ (finite at the horizon), the part below r₊(1.05) is ≤ 2e-5 of the plunging-region g⁴-weighted flux except at a = 0.998 (3e-3 of a region that is 7e-4 of the total).
+  - Converged to ~1e-9 at moderate inclination, 3e-5 at i = 85° (default grid), 1.5e-3 at a = 0.998, i = 65.5° (ISCO contour on kerrz's case III/II jump). B2 agrees to its own resolution (3e-4 at 1024 × 2048).
+  - Spin and inclination derivatives (including the moving horizon and ISCO contours) match finite differences to ~1e-7.
+- **Not in fullkerr, deferred:** returning radiation from or onto the plunging region. rflag = 1 together with plunging emission must be rejected until then; so must r_in > r_ms.
+
+- **Spectrum** (`src/plunge.zig`, `spectrum.Params.plunging`). Parameters as in fullkerr: δ_J, f_col,I (f2), ξ, with `mdot` the true accretion rate (still in 1e18 g/s) and Ṁ_eff = (1 + η(δ_J))Ṁ inside kerrzbb; `eta` must be 0, `r_in` null and rflag off. Inside the ISCO each emitter carries its own colour correction f_col,I(r_I/r)^ξ (weight × (f_col/f_loc)⁴, x0 × f_col/f_loc).
+  - Tests: δ_J = 0 reproduces kerrbb with η = 0 (1e-13); restricted to samples outside the ISCO, plunging mode equals kerrbb with η(δ_J) and (1 + η)Ṁ (1e-12); all 10 parameter derivatives match finite differences (1e-5).
+- **Intra-ISCO thermodynamics** (`plunge.Disc`, Mummery et al. 2024, eqs. A24–A32). Adiabatic plunge, de − (P + e)/ρ dρ = 0, with gas and radiation pressure, H = c_s r²/√(2GMr_I), Σ = Ṁ/(2πr|U^r|), |U^r| = c√(2/3r_I)(r_I/r − 1)^(3/2) + α^(1/2)c_s,I, T_c⁴ = (3κΣ/8)T_R⁴ with κ = κ_es + κ_ff (Kramers). With K = Σ√(2GMr_I)/r², ρ = K/c_s and P = Kc_s, so e and ρ depend on r only through K and the ODE is dT_c/dK in closed form.
+  - RK4 in y = √(r_I/r − 1) (removes the √ singularity of U^r at the ISCO), 256 steps on a grid quadratic in y, cubic Hermite interpolation; generic over T, so the profile carries ∂/∂(a, M, Ṁ, δ_J).
+  - At the ISCO, c_s,I solves c^(9/4) − Bc^(5/4) − A = 0 (fullkerr's `csI`, including the radiation-pressure B term fullkerr loses), and κ is iterated to self-consistency with κ_ff, so T_R is continuous at the ISCO. fullkerr uses κ_es alone there.
+  - `plunge.Options`: α (0.1, fullkerr's hard-coded value), n_steps, end_offset (r₊(1 + 0.005); must be inside the image panel's end).
+  - Tests: gas-only and radiation-only limits reproduce eqs. A34 and A33 (1e-6); converged to 1e-6 against 2048 steps over Ṁ = 0.14–14 × 1e18 g/s; derivatives in (a, M, Ṁ, δ_J) match finite differences (1e-5).
+  - Against fullkerr's `return_temp` with the `rI` fix (sandbox, not in the repo): T_R agrees to ≤ 5e-4 for (a, M, ṁ, δ_J) = (0, 8.5, 0.1, 0.05) and (0.5, 10, 1, 0.04); 0.3–0.8 % for ṁ = 0.01 and for M = 10⁶, where κ_ff matters at the ISCO (with κ_es-only at the ISCO, as fullkerr, 0.2 %).
+  - Mummery et al. (2025) eq. 3 writes the gas-pressure flux with [1 + ε⁻¹(r_I/r − 1)^(3/2)]^(−5/4); eq. A34 of Mummery et al. (2024), and the ODE here, give exponent −1 for the flux (−1/4 for T_R).
+
+- **Top level** (`kerrzbb.zig`). `Params.plunging` (bool) with `delta_j`, `fcol_isco`, `xi`; the `Parameter` enum gains delta_j, fcol_isco, xi after r_in (Jacobian columns and C free-mask bits 0–8 unchanged). `kerrbb_parameters` and `plunging_parameters` are the free sets of each mode; a free parameter outside the mode's set (eta, r_in with plunging; delta_j, fcol_isco, xi without) is `FreeParameterNotUsed` (C status invalid_argument until step 9). Dispatch now covers up to 12 duals: ReleaseSafe library 9.3 → 11.1 MB, cold build 43 → 55 s.
+  - Cost (ReleaseFast, 200 bins, a, i, Ṁ free, one thread, this VM): kerrbb mode 55 / 90 / 68 ms (new (a, i) value only / with derivatives / cached geometry), plunging mode 82 / 137 / 97 ms.
+  - Tests: plunging evaluate equals the spectrum module (1e-14); the 10-parameter plunging Jacobian matches finite differences and its columns do not depend on which others are free; the cache reuses geometry across delta_J and not across the plunging switch; invalid combinations.
+
+- **Validation against fullkerr** (`validation/fullkerr_compare.py`, `validation/fullkerr/driver.f90`, `zig build fullkerr-reference`). Builds fullkerr as released and with the three fixes above (each also restricted to inside or outside the ISCO), and compares N(E_mid) dE on fullkerr's own energy grid (300 log bins, 0.05–75 keV) with r_out = 1000:
+
+      python validation/fullkerr_compare.py --fullkerr ~/path/to/fullkerr --out validation/fullkerr/plots
+
+  Results (2026-12-01; five cases: MAXI J1820 Nu29 parameters, the Fig. 7 disc of Mummery et al. 2024, an i = 75° M33 X-7-like disc, a = 0.9, a = −0.5; "a = 0" is 0.001):
+  - Against fixed fullkerr: total within 0.25 % from 0.5 keV to where the spectrum has fallen by 10⁶ (≤ 0.07 % for the MAXI J1820 case); inside-ISCO component within 0.5 %, outside within 1.2 %. The components differ more than the total because the two codes split image pixels at the ISCO differently.
+  - Against released fullkerr (kerrzbb / fullkerr): inside-ISCO component 1.04–1.10 at 0.5–2 keV, 1.21–1.26 at 5 keV and 1.44–1.81 at 12–20 keV (the `rI` bug lowers c_s,I and the intra-ISCO temperature); total 1.02–1.15 at 5 keV, 1.04–1.37 at 8 keV, 1.08–1.73 at 12–20 keV, i.e. in the band that carries the plunging-region signal. The outer-grid bug adds 0.4–1.2 % at 0.5 keV.
+
+- **Interfaces** (step 9). C ABI version 0.1.0 (breaking): `kzbb_Params` gains `plunging`, `delta_j`, `fcol_isco`, `xi` at the end; `kzbb_Options` gains `n_plunge`, `horizon_offset`, `plunge_alpha`, `plunge_steps`; free-mask bits `KZBB_DELTA_J`, `KZBB_FCOL_ISCO`, `KZBB_XI` (9–11); status `KZBB_FREE_PARAMETER_NOT_USED` (11); `kzbb_image_sample_count` now takes the parameters too (the plunging panel adds samples). A test translates `include/kerrzbb.h` with `@cImport` and checks every struct size and field offset, mask bit and status code against the Zig side. Python: `plunging`, `delta_j`, `fcol_isco`, `xi` keywords, `KERRBB_PARAMETERS` / `PLUNGING_PARAMETERS`. Julia: the same keywords in `kerrzbb_flux` and a `KerrzBBPlungingModel` for SpectralFitting; `zig build julia-reference` writes `ZIG_PLUNGING_REFERENCE` as well (not run here: no Julia in the sandbox). XSPEC: a second local model, `kerrzbbpl` (a, i, Mbh, Mdd = true rate, Dbh, hd, deltaJ, hdI, xi, lflag), with its own cached model instance.
+
+- **Returning radiation with the plunging region** (2026-12-02). Backward rays that land between r_lo = r₊(1 + 0.02) and r_isco now count. Inside the ISCO the emitted flux is F_out = F_p + F_in: the intrinsic plunging flux plus the absorbed returning radiation, re-emitted thermally (no albedo, as kerrbb assumes for the disc); no stress term (free fall), and the momentum deposited by the absorbed photons is neglected. F_in inside is solved on `n_inner` = 16 extra unknowns (absorbers in the plunging frame), so the system stays one linear solve and F_out is continuous at the ISCO. Option `irradiate_plunging` (Zig only) switches the irradiation of the plunging gas off.
+  - Kernel: a second ψ panel per (row, χ) from the edge of rays landing at r_lo to the r_isco edge (`n_psi_inner` = 24 Gauss–Legendre nodes; the original panel is unchanged); plunging absorbers use a general LNRF boost (`GasFrame`), and plunging emitters the redshift 1/(E (u^t − λu^φ − k_r u^r)) and cos θ_e = √Q/(r E_local).
+  - **kerrz bug (for Fergus):** `TraceResult.velocity` sets the radial sign from sign(sn) alone. That matches dr/dτ for radial cases II and III but is reversed for case I (6 of 224 plunging rays in the test, all case I), so kerrzbb takes the sign at the emitter from r(τ) one small Mino-time step back instead. Yesterday's observer-ray check only met cases II and III.
+  - Tests: the general frame reproduces the disc launch for a circular orbit (1e-12); the emitter radial sign against finite differences of r(τ) on 224 plunging rays (cases I–III); with no source and no irradiation the plunging kernel's disc rows and profile are bitwise the disc kernel's, and at spectrum level δ_J = 0 without irradiation is kerrbb with rflag (1e-12); continuity at the ISCO; doubling n_inner or n_psi_inner changes F_in by ≤ 1.5e-3 (n_chi, shared with the disc kernel, dominates at up to 0.8 % for 16 → 32); the 10-parameter Jacobian with plunging and rflag against finite differences.
+  - Effect (a = 0.5, δ_J = 0.05, M = 10, Ṁ = 1.4e18 g/s): the plunging region's intrinsic power is 37 % of the disc's, and 12 % of it lands on the disc (4.5 % for the disc's own emission), so the inner disc's F_in rises by a factor 2.8 at the ISCO, 2.4 at 2 r_isco and 1.7 at 20 r_isco. Irradiating the plunging gas adds a further 7 % to what the disc absorbs.
+  - Cost: the kernel at default resolution takes 0.54 s instead of 0.20 s (a = 0.3, one thread, ReleaseSafe, this VM): 16 more rows, a second ψ panel and a second edge search per (row, χ). It depends only on the spin, so fits that keep a fixed reuse it.
+  - Interfaces: C options `n_plunge_radii`, `n_plunge_psi` (appended); XSPEC `kerrzbbpl` gains `rflag` (11 parameters); Python/Julia accept `returning_radiation` with `plunging`; Julia reference gains a plunging + rflag case.
+
+- **Review fixes (2026-12-02).**
+  - Plunging emitters in the returning kernel: the radial term of the emitter's local energy and cos θ_e need sign(E) for photons with negative energy at infinity (inside the ergosphere). Latent: every such backward ray ends at the horizon (0 of 6e5 sampled rays reach the gas), so no result changed bitwise. Covered by a test that rebuilds each launched photon's local energy from kerrz's plunging velocity.
+  - `plunge.iscoState`: the opacity fixed-point iteration maps κ → ~C/κ when free-free dominates and oscillated (δ_J ≲ 1e-5, where the plunging flux is ≲ 1e-7 of the disc's); now damped and iterated to convergence. Spectra against fullkerr unchanged.
+  - Plunging + rflag options must have image `horizon_offset` ≥ returning `horizon_offset` (else samples just above the panel's inner end got F_in = 0).
+  - Not changed: `disc.iscoRadius` lies above kerrz's `metric.isco` by ≤ 1e-13 (relative) at a third of spins; a kernel ray landing in that window would trip kerrz's `r ≤ isco` assertion in `plungingFourVelocity`. kerrz's `velocity()` case-I sign bug cannot reach the image: 0 of 1.8e5 plunging-region image rays are case I.
+
+Possible next steps: tuning `n_plunge`; refitting MAXI J1820+070 with `kerrzbbpl`.
+
+fullkerr issues to keep in mind when comparing (as released, built with gfortran 13):
+- `csI` uses an undeclared, uninitialised `rI` (implicitly typed) in the radiation-pressure term; it evaluates as 0. Replacing it with `r_isco` changes c_s,I/c from 1.07e-3 to 1.32e-3 and mid-plunge T_eff by ~3% (a = 0, M = 8.5, ṁ = 0.1, δ_J = 0.05).
+- The straight-line loop (300 < r < 1000) uses the GR grid's `alpha` and `dOmega` instead of `alphan` and `dOmegan`: −32% at 0.1 keV, −7% at 0.2 keV, nothing above ~0.5 keV for those parameters. r_out = 1000.
+- `t_r` is a non-SAVE local that is only set when the geometry is retraced; it works because gfortran puts it in static storage.
+- `return_temp` takes its finite-difference partials with absolute steps, dx = 1e-5 m and dt = 1e-5 keV. At M = 10⁶ M☉ (r ~ 10¹⁰ m) the r step is at round-off and T_R inside the ISCO comes out up to 16 % high; with relative steps it agrees with kerrzbb to 0.8 %. Harmless at stellar masses.

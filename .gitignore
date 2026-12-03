@@ -13,3 +13,4 @@ zig-out/
 validation/ctf_compare.json
 validation/grid_comparison/
 *.png
+validation/fullkerr/build/
