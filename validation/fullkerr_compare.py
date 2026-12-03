@@ -9,7 +9,7 @@ the state of the working tree does not matter, and builds it in --build
 (default: validation/fullkerr/build) in six variants:
 
 - "released": fullkerr.f90 as published.
-- "fixed": with three corrections (see PLAN.md, plunging-region section):
+- "fixed": with three corrections (see VALIDATION.md, "Plunging region"):
   the radiation-pressure term of `csI` uses the ISCO radius instead of an
   undeclared, uninitialised `rI`; the straight-line (300 < r < 1000) loop
   uses its own image grid (`alphan`, `dOmegan`) instead of the GR grid's;
