@@ -180,7 +180,7 @@ def plot(args, d, kz, done, out):
             for f, c in zip([1, 2, 4], ["C0", "C1", "C3"]):
                 j = int(np.argmin(np.abs(emid - f * e_pk)))
                 axes[0].plot(incl, kz[0, 0, ie, ia, :, j] / ref[0, 0, ie, ia, :, j] - 1, c=c, ls=ls, marker=".",
-                             label=f"$\eta$={eta[ie]:.1f}, E={f}$E_{{pk}}$" if ie in (0, eta.size - 1) or f == 1 else None)
+                             label=f"$\\eta$={eta[ie]:.1f}, E={f}$E_{{pk}}$" if ie in (0, eta.size - 1) or f == 1 else None)
         axes[0].set_xlabel("i (deg)")
         axes[0].set_ylabel(f"kerrzbb / table integral $-$ 1  (a = {spin[ia]:.4g})")
         axes[0].legend(fontsize=7, ncol=2)
@@ -188,7 +188,7 @@ def plot(args, d, kz, done, out):
         for ie, c in zip([0, eta.size - 1], ["C0", "C3"]):
             for arr, ls, lab in [(ref, "-", "table"), (kz, "--", "kerrzbb")]:
                 y = np.log(arr[0, 0, ie, ia, :, j])
-                axes[1].plot(incl[1:-1], np.diff(y, 2), c=c, ls=ls, marker=".", label=f"{lab}, $\eta$={eta[ie]:.0f}")
+                axes[1].plot(incl[1:-1], np.diff(y, 2), c=c, ls=ls, marker=".", label=f"{lab}, $\\eta$={eta[ie]:.0f}")
         axes[1].set_xlabel("i (deg)")
         axes[1].set_ylabel(r"$\Delta^2_i \ln N$ at $E = 2E_{\rm pk}$")
         axes[1].legend(fontsize=8)

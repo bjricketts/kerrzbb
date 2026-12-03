@@ -4,13 +4,12 @@ __pycache__/
 papers/
 python/**/__pycache__/
 validation/__pycache__/
-validation/derivative_scan.*
-validation/kerrbb_comparison*
-validation/kerrbb_reference.json
 validation/kerrbb_table.json
 zig-out/
 .DS_Store
-validation/ctf_compare.json
 validation/grid_comparison/
 *.png
 validation/fullkerr/build/
+validation/*.json
+validation/*.csv
+validation/derivative_scan.zig

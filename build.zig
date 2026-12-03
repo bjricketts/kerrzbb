@@ -55,34 +55,6 @@ pub fn build(b: *std.Build) void {
     const validate_step = b.step("validate", "Run the physical validation checks");
     validate_step.dependOn(&run_validate.step);
 
-    const compare = b.addExecutable(.{
-        .name = "compare-kerrbb",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("validation/compare_kerrbb.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "kerrzbb", .module = mod }},
-        }),
-    });
-    const run_compare = b.addRunArtifact(compare);
-    if (b.args) |args| run_compare.addArgs(args);
-    const compare_step = b.step("compare", "Compare with XSPEC kerrbb reference spectra");
-    compare_step.dependOn(&run_compare.step);
-
-    const scan = b.addExecutable(.{
-        .name = "derivative-scan",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("validation/derivative_scan.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "kerrzbb", .module = mod }},
-        }),
-    });
-    const run_scan = b.addRunArtifact(scan);
-    if (b.args) |args| run_scan.addArgs(args);
-    const scan_step = b.step("derivative-scan", "Scan spin and inclination derivatives against finite differences");
-    scan_step.dependOn(&run_scan.step);
-
     // Shared library with the C ABI (include/kerrzbb.h).
     const lib = b.addLibrary(.{
         .name = "kerrzbb",
@@ -143,18 +115,4 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_fullkerr_ref.addArgs(args);
     const fullkerr_ref_step = b.step("fullkerr-reference", "Plunging-mode spectra on fullkerr's energy grid (see validation/fullkerr_compare.py)");
     fullkerr_ref_step.dependOn(&run_fullkerr_ref.step);
-
-    const ctf_compare = b.addExecutable(.{
-        .name = "ctf-compare",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("validation/ctf_compare.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "kerrzbb", .module = mod }},
-        }),
-    });
-    const run_ctf = b.addRunArtifact(ctf_compare);
-    if (b.args) |args| run_ctf.addArgs(args);
-    const ctf_step = b.step("ctf-compare", "Compare the image-plane integration with Cunningham transfer functions");
-    ctf_step.dependOn(&run_ctf.step);
 }

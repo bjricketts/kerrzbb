@@ -70,7 +70,7 @@ pub fn main() !void {
         const metric = kerrz.KerrMetric(D0).init(.one, a);
         const kernel = try kbb.returning.buildKernel(D0, allocator, a, r_in, false, .{});
         defer kernel.deinit();
-        const profile = try kbb.returning.solve(D0, allocator, kernel, .zero);
+        const profile = try kbb.returning.solve(D0, allocator, kernel, .zero, null);
         defer profile.deinit();
 
         // Integrate in log r from r_in to 1e5 (beyond, photons essentially all escape).

@@ -122,8 +122,7 @@ the inclination derivative is per degree.
 ## Validation
 
 VALIDATION.md describes how kerrzbb is checked against XSPEC kerrbb, the
-paper, fullkerr and kerrz's transfer functions, with the latest results and the
-commands to rerun them. In short: for zero torque, kerrzbb agrees with kerrbb's
+paper and fullkerr, with the latest results and the commands to rerun them. In short: for zero torque, kerrzbb agrees with kerrbb's
 table to about 0.1 % without self-irradiation and to about 1 % with it for
 a <= 0.9; the plunging region agrees with fullkerr (bugs fixed) to 0.25 %
 above 0.5 keV.
@@ -170,13 +169,10 @@ In kerrz (to report upstream):
   behaviour, which is why `ReleaseSafe` is recommended.
 - `isPathological` (transfer tables) rejects traces with J > 1e6 in absolute
   terms although J ~ r², and the autodiff ∂r/∂β is inaccurate within ~1e-4
-  rad of the α axis. Neither affects kerrzbb's image (checked to 7e-8); both
-  are worked around in `validation/ctf_compare.zig`.
+  rad of the α axis. Neither affects kerrzbb's image (checked to 7e-8).
 
 In kerrzbb:
 
 - `disc.iscoRadius` can lie above kerrz's `metric.isco` by ≤ 1e-13
   (relative); a kernel ray landing in that window would trip kerrz's
   `r ≤ isco` assertion in `plungingFourVelocity`.
-- `validation/ctf_compare.zig` does not build against the current kerrz API,
-  and the `derivative-scan` build step's source is not in the repository.

@@ -8,32 +8,52 @@ comparisons with other codes and the numbers worth knowing.
 
 ## Commands
 
-    zig build test                                            # unit tests
-    zig build validate                                        # escape fraction of disc emission
-    zig build returning-fractions                             # fates of emitted photons (Fig. 2)
-    python validation/kerrbb_table_extract.py $HEADAS/../spectral/modelData/kerrbb.fits
-    zig build compare -- validation/kerrbb_table.json out.json   # against kerrbb's table nodes
-    python validation/plot_comparison.py out.json
-    python validation/kerrbb_reference.py                     # binned, through PyXspec
+    zig build test                                     # unit tests
+    zig build validate                                 # escape fraction of disc emission
+    zig build returning-fractions -Doptimize=ReleaseFast   # fates of emitted photons (Fig. 2)
+
+    # XSPEC kerrbb (needs kerrbb.fits; xspectrampoline for the binned check)
+    python validation/grid_comparison.py               # every table node, differential N(E)
+    python validation/xspec_kerrbb.py --self-check     # XSPEC's own binning error
+    python validation/binned_comparison.py             # every table node, binned, against XSPEC
+    python validation/runkbb_binning_demo.py           # why XSPEC's binned residuals oscillate
+
+    # fullkerr (needs gfortran and a fullkerr checkout)
     python validation/fullkerr_compare.py --fullkerr /path/to/fullkerr --out validation/fullkerr/plots
-    python validation/plunging_diagnostics.py                 # plunging region and rflag on/off
-    python validation/benchmark.py                            # timings
+
+    # Diagnostics and timing (Python bindings only)
+    python validation/parameter_sweeps.py              # one-parameter sweeps and exact scaling checks
+    python validation/disc_by_radius.py                # images and spectra resolved by emission radius
+    python validation/plunging_diagnostics.py          # plunging region and rflag on/off
+    python validation/benchmark.py                     # timings
 
 ## Against XSPEC kerrbb
 
-kerrbb's table (`kerrbb.fits`, read by `runkbb.f` in HEASoft 6.36) holds the
+kerrbb's table (`kerrbb.fits`, read by `runkbb.f` in HEASoft) holds the
 differential spectrum for M = Mdot = D = fcol = 1 on 46 spins (−1 to 0.9999),
 18 inclinations (0–85°), η ∈ {0, 0.2, …, 1} and 601 energies (1e-3 to 1e3
-keV), with one column per (rflag, lflag). `zig build compare` evaluates
-`spectrum.density` at the table nodes themselves, so no interpolation enters.
+keV), with one column per (rflag, lflag). `grid_comparison.py` evaluates
+kerrzbb at every node (no interpolation in a, i or η on either side), and
+`binned_comparison.py` compares binned spectra with XSPEC itself, through
+xspectrampoline, splitting the residual into
 
-Without returning radiation (2026-09-25; 216 nodes: a from −0.9 to 0.9999,
-i ∈ {5, 30, 60, 85}°, η ∈ {0, 0.6, 1}, lflag 0 and 1):
+    kerrzbb / XSPEC = (kerrzbb / accurate integral of the table) x (table integral / XSPEC).
 
-- **η = 0:** within 0.13 % wherever E·N exceeds 1e-3 of its peak and
-  E ≥ 0.002 keV, for every spin, inclination and lflag. A constant offset of
-  −0.04 % (all energies and spins) most likely comes from the physical
-  constants. At 1e-3 keV (the outer disc for M = 1): −0.6 %.
+`xspec_kerrbb.py` transcribes runkbb's binning in numpy (it reproduces XSPEC to
+~4e-6) and measures XSPEC's own binning error: up to 0.6 % in the Wien tail,
+biased high because the tail is convex, and oscillating with energy because the
+chord rule's error depends on where bin edges fall between table energies
+(`runkbb_binning_demo.py`). Between spin nodes XSPEC interpolates linearly,
+which adds several per cent at high spin and inclination (+7.9 % for a = 0.9,
+i = 85°), so compare at nodes.
+
+Results without returning radiation:
+
+- **η = 0:** with kerrbb's kiloparsec (3.085e21 cm, `--kerrbb-kpc`, which
+  kerrbb's table normalisation implies) the median deviation is ~2e-5;
+  within 0.13 % wherever E·N exceeds 1e-3 of its peak and E ≥ 0.002 keV, for
+  every spin, inclination and lflag. With kerrzbb's own kiloparsec there is a
+  constant −0.04 %.
 - **η > 0:** within 0.1 % up to the peak; above it ±2–5 % at 10 % of the peak
   and up to ±13 % deep in the Wien tail. The deviation varies irregularly with
   spin, vanishes for a ≥ 0.998, and is present at i = 5°. kerrzbb is converged
@@ -41,31 +61,18 @@ i ∈ {5, 30, 60, 85}°, η ∈ {0, 0.6, 1}, lflag 0 and 1):
   kerrbb's table does not resolve the emissivity step at r_in that a finite
   torque produces.
 
-With returning radiation (FLUX3/FLUX4; η = 0, lflag 0 and 1, i = 30/60/85°):
-max |deviation| ≤ 0.5 % for a ≤ 0.90, 0.8 % at 0.98, 1.5 % at 0.998 and
-2–5 % at 0.9999 (8 % in the Wien tail at 85°). Above a ≈ 0.9 there is a
-deficit at low energy (the outer disc), up to −1.6 % at a = 0.9999 at every
-inclination, i.e. F_in about 5 % lower than kerrbb's at large radii. kerrzbb's
-forward and backward calculations agree with each other and give ι_ret about
-5 % (relative) below the paper's 27 % at a = 0.9999, so the difference most
-likely lies in Li et al.'s returning-radiation amplitude at high spin; this is
-not proven. With η = 1 the deviations are irregular in spin (±4 % at low
-energy), as without returning radiation.
-
-Binned, through PyXspec (`validation/kerrbb_reference.py`; 60 cases, M = 10,
-Mdot = 1, D = 10, fcol = 1.7, 200 log bins from 0.1 to 50 keV). The difference
-splits into three parts:
-
-1. XSPEC's own binning (trapezoid rule on the 0.01-dex table): about +1e-4 at
-   the median, up to +0.5 % in the Wien tail, biased high because the tail is
-   convex.
-2. kerrzbb against the accurately integrated table at the nodes: as above.
-3. Off-node spins: XSPEC interpolates linearly between spin nodes. Doing the
-   same between kerrzbb's node spectra reproduces XSPEC's deviation (+7.5 %
-   against +7.9 % for a = 0.9, i = 85°, η = 0; +2.0 % against +2.5 % at 30°).
+With returning radiation (2026-09-25, before the 2026-11-30 fix to the
+inner-edge search, which raised F_in between ~1.3 and 1.7 r_g at high spin;
+rerun `grid_comparison.py` to update): max |deviation| ≤ 0.5 % for a ≤ 0.90,
+0.8 % at 0.98, 1.5 % at 0.998 and 2–5 % at 0.9999 (8 % in the Wien tail at
+85°), with a deficit at low energy (the outer disc) above a ≈ 0.9, up to
+−1.6 % at a = 0.9999. With η = 1 the deviations are irregular in spin (±4 % at
+low energy), as without returning radiation.
 
 ## Physical checks
 
+- **Scalings:** for norm, distance, mdot, mass and fcol the spectrum follows
+  exactly from a baseline one (`parameter_sweeps.py` checks this).
 - **Normalisations:** N0 and µ (eqs. 16, 17) derived from cgs constants
   reproduce the paper's 0.07205 and 0.1202.
 - **Disc flux:** the Page–Thorne closed form against eq. (D13) by quadrature;
@@ -83,9 +90,13 @@ splits into three parts:
   - eq. (D12) carries no net energy for an arbitrary stress (1e-4); net power
     equals ε_in Mdot_eff with self-irradiation (4e-4);
   - returned, captured and escaping fractions (ι_ret, ι_BH, ι_esc), forward
-    ray tracing (`zig build returning-fractions`): (1.67 %, 0.68 %, 97.66 %)
-    at a = 0.001, paper (1.7, 0.66, 97.6); (25.8 %, 4.0 %, 70.2 %) at
-    a = 0.9999, paper (27, 4, 69). The backward kernel agrees to 1 %;
+    ray tracing (`zig build returning-fractions`, rerun 2026-12-03):
+    (1.67 %, 0.68 %, 97.66 %) at a = 0.001, paper (1.7, 0.66, 97.6);
+    (25.8 %, 4.0 %, 70.1 %) at a = 0.9999, paper (27, 4, 69), so ι_ret is 1.2
+    points (4.5 % relative) below the paper there. The backward kernel agrees
+    to 1 %;
+  - F_in near the inner edge matches Li et al. Fig. 1 to ≲ 0.02 dex (a unit
+    test against digitised values);
   - Fig. 6 (a = 0.999, i = 30°, η = 0): the rflag = 1 spectrum equals the
     rflag = 0 spectrum with Mdot × 1.23 to within 0.3–2 %, as the paper states;
   - convergence at a = 0.998: F_in/F0 at r ≥ 3 r_in is stable to 0.3 % against
@@ -98,9 +109,7 @@ Every parameter's derivative is checked against finite differences in the unit
 tests (the full Jacobian, with and without rflag and the plunging region, to
 1e-5–1e-4). A scan at i = 60° over 105 spins from −0.9998 to 0.99987, in bins
 at 1, 5 and 15 keV, against Richardson-extrapolated finite differences, gave
-the results below. Its source (`validation/derivative_scan.zig`, behind the
-`derivative-scan` build step) is not in the repository, so the step does not
-build:
+the results below (2026-09-25; the scan's source was never committed):
 
 - below a = 0.99, ∂N/∂a agrees to ≤ 1.2e-4 relative;
 - for a ≥ 0.99 the median is 2e-4, with outliers up to 0.85 % whose sign
@@ -179,25 +188,22 @@ Other plunging-region checks:
   emission), raising the inner disc's F_in by 2.8× at the ISCO, 2.4× at
   2 r_isco and 1.7× at 20 r_isco.
 
-## Cunningham transfer functions
+## Cunningham transfer functions (2026-10, not rerun)
 
-`zig build ctf-compare -Doptimize=ReleaseFast` and
-`python validation/plot_ctf_compare.py` compare the image-plane integration
-(B1) with kerrz's Cunningham transfer functions (figures
-`validation/ctf_{cost,tabulated,spectra,gmax}.png`). Conclusion: no speed or
-accuracy case for a transfer-function path. Both cost ~0.6–1 µs per sample
-once the geometry is known; tabulating on kerrbb's (a, i) grid costs 1e-4–1e-2
-in accuracy and the exact derivatives, and would save only the 2–6 ms of
-tracing per new (a, i). B1 at 64 × 48 is converged to ≤ 4e-7 below i ≈ 70°
-and could be a faster default there.
-
-`validation/ctf_compare.zig` does not build against the current kerrz API and
-needs updating before it is run again.
+A comparison of the image-plane integration (B1) with kerrz's Cunningham
+transfer functions found no speed or accuracy case for a transfer-function
+path. Both cost ~0.6–1 µs per sample once the geometry is known; tabulating
+on kerrbb's (a, i) grid costs 1e-4–1e-2 in accuracy and the exact derivatives,
+and would save only the 2–6 ms of tracing per new (a, i). B1 at 64 × 48 is
+converged to ≤ 4e-7 below i ≈ 70° and could be a faster default there. The
+code (`validation/ctf_compare.zig`, `plot_ctf_compare.py`) was removed once it
+no longer built against kerrz; it is in the git history.
 
 ## Known disagreements and limits
 
 - kerrbb's table for η > 0 above the spectral peak (see above).
-- ι_ret at a = 0.9999: 5 % (relative) below Li et al.
+- ι_ret at a = 0.9999: 4.5 % (relative) below Li et al.
+- The rflag = 1 comparison with kerrbb predates the inner-edge fix.
 - Spins with |a| < 1e-3 are rejected: kerrz cannot locate the disc contours
   there (at a = 1e-6 the values are right but ∂r/∂a is ill-conditioned; at
   a = 0 the angular integrals fail).
