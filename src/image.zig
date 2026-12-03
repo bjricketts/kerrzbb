@@ -32,7 +32,6 @@ const disc = @import("disc.zig");
 const eval = @import("expr.zig").eval;
 const quadrature = @import("quadrature.zig");
 const parallel = @import("parallel.zig");
-const trace_guard = @import("trace_guard.zig");
 
 const KerrMetric = kerrz.KerrMetric;
 const FourVector = kerrz.FourVector;
@@ -149,30 +148,22 @@ fn Setup(comptime T: type) type {
             /// the equatorial plane.
             captured: bool,
             escaped: bool,
-            /// The trace, needed for the redshift of plunging emitters; null
-            /// for a ray kerrz cannot trace, which counts as captured.
-            res: ?kerrz.TraceResult(T),
+            /// The trace, needed for the redshift of plunging emitters.
+            res: kerrz.TraceResult(T),
         };
 
         /// First equatorial crossing of the ray with impact parameters
         /// (alpha, beta).
         fn cross(self: Self, alpha: T, beta: T) Hit {
-            // Rays that kerrz cannot trace safely are moved by a
-            // tiny relative change of the image radius (see trace_guard.zig).
-            var geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, alpha, beta);
-            var k: usize = 0;
-            while (trace_guard.unsafe(self.a.x, geod.eta.x, geod.lambda.x, self.x_obs.r.x)) : (k += 1) {
-                if (k == trace_guard.nudges.len) {
-                    return .{ .r = .zero, .geod = geod, .captured = true, .escaped = false, .res = null };
-                }
-                const f: T = .promote(1.0 + trace_guard.nudges[k]);
-                geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, A.mult(alpha, f), A.mult(beta, f));
-            }
+            const geod = NullGeodesic(T).fromImpactParameters(self.metric, self.x_obs, alpha, beta);
             const res = geod.traceToAngle(self.metric, .promote(std.math.pi / 2.0), .{});
+            // kerrz returns a NaN radius for the rare ray it cannot trace
+            // (an elliptic integral outside its domain); count it as captured.
+            const traced = std.math.isFinite(res.r.x);
             return .{
                 .r = res.r,
                 .geod = geod,
-                .captured = res.status == .event_horizon or res.status == .infinity,
+                .captured = !traced or res.status == .event_horizon or res.status == .infinity,
                 .escaped = res.status == .infinity,
                 .res = res,
             };
@@ -187,7 +178,7 @@ fn Setup(comptime T: type) type {
                 const em = self.emission(hit.r, hit.geod.lambda, hit.geod.eta);
                 return .{ .g = em.g, .cos_em = em.cos_em };
             }
-            const g = kerrz.redshift.keplerianRedshiftAsymptotic(T, self.metric, hit.geod, hit.res.?);
+            const g = kerrz.redshift.keplerianRedshiftAsymptotic(T, self.metric, hit.geod, hit.res);
             return .{ .g = g, .cos_em = eval("g * sqrt(carter) / r", .{ .g = g, .carter = hit.geod.eta, .r = hit.r }) };
         }
 

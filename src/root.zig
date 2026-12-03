@@ -25,8 +25,7 @@
 //! - disc: circular orbits, the ISCO, and the intrinsic flux of a thin disc
 //!   with a torque at its inner edge (Page-Thorne).
 //! - plunge: the flux and colour correction inside the ISCO.
-//! - quadrature, parallel, trace_guard: Gauss-Legendre rules, a thread pool,
-//!   and workarounds for rays that kerrz cannot trace reliably.
+//! - quadrature, parallel: Gauss-Legendre rules and a thread pool.
 //! - image: the disc image as weighted samples on the observer's sky.
 //! - returning: the returning-radiation operator and the self-consistent
 //!   flux it implies.
@@ -65,7 +64,6 @@ pub const expr = @import("expr.zig");
 pub const disc = @import("disc.zig");
 pub const quadrature = @import("quadrature.zig");
 pub const parallel = @import("parallel.zig");
-pub const trace_guard = @import("trace_guard.zig");
 pub const image = @import("image.zig");
 pub const spectrum = @import("spectrum.zig");
 pub const returning = @import("returning.zig");

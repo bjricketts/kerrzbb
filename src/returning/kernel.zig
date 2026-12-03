@@ -7,7 +7,6 @@ const std = @import("std");
 const kerrz = @import("kerrz");
 const quadrature = @import("../quadrature.zig");
 const parallel = @import("../parallel.zig");
-const trace_guard = @import("../trace_guard.zig");
 const returning = @import("../returning.zig");
 const frames = @import("frames.zig");
 const eval = @import("../expr.zig").eval;
@@ -140,7 +139,6 @@ pub fn weights(comptime T: type, nodes: []const T, r: T) Weights(T) {
 /// A backward ray from the absorbing radius, launched in the absorber's frame
 /// at angle psi from the black hole direction and azimuth chi around it.
 pub fn Ray(comptime T: type) type {
-    const A = T.Algebra;
     return struct {
         const Self = @This();
 
@@ -166,17 +164,10 @@ pub fn Ray(comptime T: type) type {
             psi: T,
             chi: f64,
         ) Self {
-            // Rays that kerrz cannot trace safely are moved by a
-            // tiny relative change of psi (see trace_guard.zig).
-            var l = absorber.launch(r_a, psi, chi);
-            var k: usize = 0;
-            while (trace_guard.unsafe(metric.a.x, l.geod.eta.x, l.geod.lambda.x, r_a.x)) : (k += 1) {
-                if (k == trace_guard.nudges.len) {
-                    return .{ .geod = l.geod, .E = l.E, .nphi = l.nphi, .nz = l.nz, .r_e = .zero, .kr_sign_e = 1, .crossed = false };
-                }
-                l = absorber.launch(r_a, A.mult(psi, .promote(1.0 + trace_guard.nudges[k])), chi);
-            }
+            const l = absorber.launch(r_a, psi, chi);
             const res = l.geod.traceToAngle(metric, .promote(std.math.pi / 2.0), .{});
+            // A NaN radius (an elliptic integral outside its domain, which
+            // kerrz reports as NaN) is not a crossing.
             const crossed = res.status != .event_horizon and res.status != .infinity and
                 std.math.isFinite(res.r.x) and res.r.x > 0;
             const kr_sign_e: f64 = if (crossed and res.r.x < metric.isco.x)
@@ -537,8 +528,8 @@ const disc = @import("../disc.zig");
 
 test "kernel at a spin where a ray hits kerrz's root cancellation" {
     // At this spin one backward ray (r_a = 156.7, psi = 0.00707) has
-    // P = 2.7e-8 in kerrz's resolvent cubic, where kerrz's roots come out NaN
-    // unless trace_guard moves the ray.
+    // P = 2.7e-8 in kerrz's resolvent cubic, where the closed-form roots
+    // cancel; the kernel must stay finite.
     const a = -0.999780280584246;
     const r_in = disc.iscoRadius(D0, .promote(a));
     const k = try buildKernel(D0, std.testing.allocator, .promote(a), r_in, false, .{});
@@ -548,8 +539,8 @@ test "kernel at a spin where a ray hits kerrz's root cancellation" {
 
 test "kernel at a spin where the inner-edge bisection meets a double root" {
     // The bisection for psi_in at r_a = 3.02 converges onto the critical
-    // curve, where kerrz's case III parameter k rounds above 1 unless
-    // trace_guard moves the ray.
+    // curve, where kerrz's case III parameter k can round above 1 (kerrz
+    // then returns NaN and the ray is dropped); the kernel must stay finite.
     const a = 0.7859251380181365;
     const r_in = disc.iscoRadius(D0, .promote(a));
     const k = try buildKernel(D0, std.testing.allocator, .promote(a), r_in, false, .{});
@@ -559,8 +550,9 @@ test "kernel at a spin where the inner-edge bisection meets a double root" {
 
 test "kernel at a spin where a tangential ergosphere ray breaks case I" {
     // At r_a = 1.9965 a near-zero-energy backward ray starts almost at a
-    // turning point, where kerrz's |x1| <= 1 check fails unless trace_guard
-    // moves the ray.
+    // turning point, with roots spanning +-1e6, where rounding puts kerrz's
+    // case I variable |x1| above 1 (kerrz clamps it); the kernel must stay
+    // finite.
     const a = 0.9432202041806631;
     const r_in = disc.iscoRadius(D0, .promote(a));
     const k = try buildKernel(D0, std.testing.allocator, .promote(a), r_in, false, .{});

@@ -156,7 +156,7 @@ Candidates are listed in Q3: a C ABI for an XSPEC local model, a Python ctypes w
   - **Noise in crossing radii.** Crossing radii carry about 1e-6 relative noise at r ~ 1e4, and about 1e-4 above i ≈ 88°.
   - **Precision loss above r ~ 1e5.** Crossings lose relative accuracy: 3e-4 at 1e6 and 5e-3 at 1e7.
   - **Assertion failure.** For extreme rays, `potentials.determineCase` can fail its assertion `r1.isReal()`. In release builds that assertion is undefined behaviour.
-  - **Two root-solver failures (found 2026-09-28, worked around in kerrzbb).** Both abort MCMC runs.
+  - **Root-solver failures (found 2026-09-28; now handled in kerrz, see Status below).** They aborted MCMC runs.
     - **Cancellation in the resolvent cubic.**
       - **Location:** `rootsOfRadialPotential`, in the branch where the discriminant is negative.
       - **Mechanism:** w+ = cbrt(−Q/2 + sqrt(P³/27 + Q²/4)) cancels when Q > 0 and |P|³ ≪ Q². When the sum rounds to 0, all four roots are NaN, and `assert(a2 > 0)` in `radialCache_case_IV` fails.
@@ -171,12 +171,11 @@ Candidates are listed in Q3: a C ABI for an XSPEC local model, a Python ctypes w
       - **Mechanism:** a backward ray starting inside the ergosphere with near-zero energy at infinity has huge η and λ, so the roots span ±1e6. If it also starts almost at a turning point, rounding puts r above r3. Then x1² > 1 + √ε, beyond kerrz's clamp, and `assert(|x1| <= 1)` in `radialCache_case_I` fails.
       - **Example:** a = 0.94322, r_a = 1.99651, η = 1.22e10, λ = −1.24e6, x1² − 1 = 3.5e-7.
       - **Proper fix, in kerrz:** a relative tolerance in `clampRoundingErrors`, or treating r beyond a turning point as that turning point.
-  - **Workaround in kerrzbb:** `src/trace_guard.zig` provides `unsafe(a, η, λ, r)`.
-    - **What it checks:** resolvent cancellation and non-finite roots; the case classification of `determineCase`, without its assertions; and every precondition `radialCache` asserts, each with a margin: |x1| ≤ 1 (I), |x2| ≤ 1 (II), k < 1 and |x3| < 1 (III), a2 > 0 and 0 < g0 < 1 (IV).
-    - **How often it triggers:** a few rays in 1.4e5 per kernel at most spins, 1e-3 at a = 0.998. Spectra are unchanged (bitwise) against the previous guard wherever that one did not crash.
-    - **What callers do:** flagged rays are moved by a relative 1e-9 … 1e-3 in ψ (returning kernel) or in image radius (image plane). A ray that no nudge clears is dropped.
-    - **Tests:** regression tests build the kernel at both failing spins.
-    - **Smoothness:** the spectrum is smooth in a across the first failing spin (relative second differences ~3e-11 at h = 1e-6).
+  - **Status (2026-12-03): handled in kerrz; `src/trace_guard.zig` removed.**
+    - **What kerrz does now:** `radialCache_case_I` clamps |x1| to 1; elliptic integrals return NaN when their preconditions fail (kerrzbb drops rays with a non-finite crossing radius); the resolvent handles w+ = 0.
+    - **Evidence:** with the guard switched off, 720 parameter sets (600 random, 120 at |a| = 0.98–0.9999 and i = 70–89°; about 5e4 rays the guard flagged) ran without a failure in ReleaseSafe. Spectra changed by at most 1e-9 and Jacobians by at most 4e-6.
+    - **Tests:** regression tests still build the kernel at the three failing spins.
+    - **Still unclamped in kerrz (asserts only):** |x2| <= 1 (case II), |x3| < 1 (III), a2 > 0 and 0 < g0 < 1 (IV), xi0 > 0 in the resolvent. None fired in the scans; in ReleaseFast a failure would be undefined behaviour.
 
 ## 7. Development setup
 - `build.zig.zon` points to `../kerrz` (a path dependency).
