@@ -131,7 +131,7 @@ pub fn EmitterSet(comptime T: type) type {
                 .out = out,
                 .xg = xg[0..n_energy],
                 .wg = wg[0..n_energy],
-            }, Ctx.run) catch unreachable;
+            }, Ctx.run) catch |err| switch (err) {};
         }
 
         /// Energy sums on a uniform grid in u = ln E (step `grid_step`),
@@ -174,7 +174,7 @@ pub fn EmitterSet(comptime T: type) type {
                 .nodes = nodes,
                 .u_lo = u_lo,
                 .h = h,
-            }, GridCtx.run) catch unreachable;
+            }, GridCtx.run) catch |err| switch (err) {};
 
             var xg: [32]f64 = @splat(0);
             var wg: [32]f64 = @splat(0);

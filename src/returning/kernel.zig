@@ -311,44 +311,56 @@ fn KernelRows(comptime T: type) type {
 
                 for (0..c.opts.n_chi) |ic| {
                     const chi = (@as(f64, @floatFromInt(ic)) + 0.5) * c.dchi;
-                    // Edge of the rays that land on the disc at r_e >= r_in, and
-                    // (plunging) of those that land at r_e >= r_lo.
-                    const psi_in = innerEdge(T, c.a, r_a, c.r_in, chi, psi_min, plunging_absorber);
-                    if (m > 0) {
-                        const psi_lo = innerEdge(T, c.a, r_a, c.r_lo, chi, psi_min, plunging_absorber) orelse continue;
-                        const top: T = psi_in orelse .promote(std.math.pi);
-                        if (top.x > psi_lo.x) {
-                            // Plain Gauss-Legendre on [psi_lo, top]: the rays that
-                            // land on the plunging region (the integrand only
-                            // has a kink at the r_in contour, where F_out is
-                            // continuous).
-                            const width = A.sub(top, psi_lo);
-                            for (c.xp, c.wp) |x, w| {
-                                const psi = eval("psi_lo + width * (0.5 * (x + 1))", .{ .psi_lo = psi_lo, .width = width, .x = x });
-                                const w_ray = eval("width * sin(psi) * (0.5 * w * dchi)", .{ .width = width, .psi = psi, .w = w, .dchi = c.dchi });
-                                c.accumulate(i, absorber, r_a, psi, chi, w_ray);
-                            }
-                        }
-                    }
-                    const edge = psi_in orelse continue;
-
-                    // psi = psi_in + (pi - psi_in) (e^{kappa t} - 1) / (e^kappa - 1),
-                    // clustering nodes on a scale ~0.1 psi_in above the edge.
-                    const width = eval("pi - edge", .{ .edge = edge });
-                    const kappa = eval("log(1 + width / (0.1 * edge))", .{ .width = width, .edge = edge });
-                    const denom = eval("exp(kappa) - 1", .{ .kappa = kappa });
-
-                    for (0..c.opts.n_psi) |ip| {
-                        const t = 0.5 * (c.xg[ip] + 1);
-                        const e_kt = eval("exp(kappa * t)", .{ .kappa = kappa, .t = t });
-                        const v = .{ .edge = edge, .width = width, .kappa = kappa, .e_kt = e_kt, .denom = denom };
-                        const psi = eval("edge + width * (e_kt - 1) / denom", v);
-                        const dpsi_dt = eval("width * kappa * e_kt / denom", v);
-                        // d Omega = sin(psi) d psi d chi
-                        const w_ray = eval("dpsi_dt * sin(psi) * (0.5 * w * dchi)", .{ .dpsi_dt = dpsi_dt, .psi = psi, .w = c.wg[ip], .dchi = c.dchi });
-                        c.accumulate(i, absorber, r_a, psi, chi, w_ray);
-                    }
+                    c.column(i, absorber, r_a, chi, psi_min, plunging_absorber);
                 }
+            }
+        }
+
+        /// The rays of absorber i at azimuth chi: from the edge of the rays
+        /// that land on the disc at r_e >= r_in and, with a plunging region,
+        /// from the edge of those that land at r_e >= r_lo.
+        fn column(c: Self, i: usize, absorber: Absorber(T), r_a: T, chi: f64, psi_min: f64, plunging_absorber: bool) void {
+            const psi_in = innerEdge(T, c.a, r_a, c.r_in, chi, psi_min, plunging_absorber);
+            if (c.inner_nodes.len > 0) {
+                const psi_lo = innerEdge(T, c.a, r_a, c.r_lo, chi, psi_min, plunging_absorber) orelse return;
+                const top: T = psi_in orelse .promote(std.math.pi);
+                if (top.x > psi_lo.x) c.plungingPanel(i, absorber, r_a, chi, psi_lo, top);
+            }
+            const edge = psi_in orelse return;
+            c.discPanel(i, absorber, r_a, chi, edge);
+        }
+
+        /// Plain Gauss-Legendre on [psi_lo, top]: the rays that land on the
+        /// plunging region (the integrand only has a kink at the r_in
+        /// contour, where F_out is continuous).
+        fn plungingPanel(c: Self, i: usize, absorber: Absorber(T), r_a: T, chi: f64, psi_lo: T, top: T) void {
+            const width = A.sub(top, psi_lo);
+            for (c.xp, c.wp) |x, w| {
+                const psi = eval("psi_lo + width * (0.5 * (x + 1))", .{ .psi_lo = psi_lo, .width = width, .x = x });
+                const w_ray = eval("width * sin(psi) * (0.5 * w * dchi)", .{ .width = width, .psi = psi, .w = w, .dchi = c.dchi });
+                c.accumulate(i, absorber, r_a, psi, chi, w_ray);
+            }
+        }
+
+        /// The rays that land on the disc, psi in [psi_in, pi]:
+        ///
+        ///     psi = psi_in + (pi - psi_in) (e^{kappa t} - 1) / (e^kappa - 1),
+        ///
+        /// clustering nodes on a scale ~0.1 psi_in above the edge.
+        fn discPanel(c: Self, i: usize, absorber: Absorber(T), r_a: T, chi: f64, edge: T) void {
+            const width = eval("pi - edge", .{ .edge = edge });
+            const kappa = eval("log(1 + width / (0.1 * edge))", .{ .width = width, .edge = edge });
+            const denom = eval("exp(kappa) - 1", .{ .kappa = kappa });
+
+            for (0..c.opts.n_psi) |ip| {
+                const t = 0.5 * (c.xg[ip] + 1);
+                const e_kt = eval("exp(kappa * t)", .{ .kappa = kappa, .t = t });
+                const v = .{ .edge = edge, .width = width, .kappa = kappa, .e_kt = e_kt, .denom = denom };
+                const psi = eval("edge + width * (e_kt - 1) / denom", v);
+                const dpsi_dt = eval("width * kappa * e_kt / denom", v);
+                // d Omega = sin(psi) d psi d chi
+                const w_ray = eval("dpsi_dt * sin(psi) * (0.5 * w * dchi)", .{ .dpsi_dt = dpsi_dt, .psi = psi, .w = c.wg[ip], .dchi = c.dchi });
+                c.accumulate(i, absorber, r_a, psi, chi, w_ray);
             }
         }
 

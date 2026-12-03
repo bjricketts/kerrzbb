@@ -1,5 +1,6 @@
-//! kerrzbb's style linter: the conventions in src/root.zig that neither the
-//! compiler nor `zig fmt` checks.
+//! kerrzbb's style linter: the conventions in src/root.zig, and checks that
+//! follow the Zen of Zig (`zig zen`), that neither the compiler nor `zig fmt`
+//! enforces.
 //!
 //!     zig build lint                  lint src/
 //!     zig build lint -- FILE|DIR ...  lint the given files and directories
@@ -8,11 +9,14 @@
 //! Findings print as `path:line:column: rule: message`; the exit status is
 //! 1 if there were any. To accept one finding, end its line with
 //! `// lint-allow: <rule>`, or put that comment on the line above; give
-//! the reason after the rule name.
+//! the reason after the rule name. `// lint-allow-file: <rule> <reason>`
+//! accepts a rule for the whole file.
 //!
 //! The linter works on the token stream and syntax tree from std.zig.Ast,
 //! so strings and comments are never mistaken for code. It has no type
 //! information: rules look at names and shapes of code only.
+
+// lint-allow-file: else-prong switches over std.zig.Token.Tag handle a few of its ~120 tags.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -24,6 +28,15 @@ pub const Rule = enum {
     history_comment,
     pub_doc,
     long_equation,
+    fmt,
+    catch_unreachable,
+    float_equality,
+    long_function,
+    deep_nesting,
+    alloc_cleanup,
+    fallible_deinit,
+    no_safety_off,
+    else_prong,
 
     pub fn name(r: Rule) []const u8 {
         return switch (r) {
@@ -33,6 +46,15 @@ pub const Rule = enum {
             .history_comment => "history-comment",
             .pub_doc => "pub-doc",
             .long_equation => "long-equation",
+            .fmt => "fmt",
+            .catch_unreachable => "catch-unreachable",
+            .float_equality => "float-equality",
+            .long_function => "long-function",
+            .deep_nesting => "deep-nesting",
+            .alloc_cleanup => "alloc-cleanup",
+            .fallible_deinit => "fallible-deinit",
+            .no_safety_off => "no-safety-off",
+            .else_prong => "else-prong",
         };
     }
 
@@ -50,6 +72,29 @@ pub const Rule = enum {
                 "init/deinit/lessThan/format are exempt)",
             .long_equation => std.fmt.comptimePrint("an expression of more than {d} nested `A.op(...)` " ++
                 "calls is written with expr.eval (tests are exempt)", .{max_algebra_calls}),
+            // Zen: focus on code rather than style.
+            .fmt => "the file is formatted by zig fmt",
+            // Zen: runtime crashes are better than bugs.
+            .catch_unreachable => "no `catch unreachable` outside comptime and tests: in ReleaseFast it is " ++
+                "undefined behaviour; propagate the error, `catch |e| std.debug.panic(...)`, or " ++
+                "`catch |e| switch (e) {}` for an empty error set",
+            // Zen: edge cases matter.
+            .float_equality => "no `==` or `!=` against a float literal (exact 0 is allowed); compare " ++
+                "with a tolerance or say why exact equality is meant",
+            // Zen: reduce the amount one must remember.
+            .long_function => std.fmt.comptimePrint("functions have at most {d} lines of code " ++
+                "(type-returning functions are exempt)", .{max_function_lines}),
+            .deep_nesting => std.fmt.comptimePrint("control flow nests at most {d} levels deep " ++
+                "inside a function", .{max_nesting}),
+            // Zen: resource allocation may fail; deallocation must succeed. Memory is a resource.
+            .alloc_cleanup => "an allocation is followed by `defer` or `errdefer` cleanup before the " ++
+                "next `try`",
+            .fallible_deinit => "deinit cannot fail: it does not return an error union",
+            // Zen: runtime crashes are better than bugs.
+            .no_safety_off => "no @setRuntimeSafety(false)",
+            // Zen: edge cases matter; compile errors are better than runtime crashes.
+            .else_prong => "switches list their cases instead of `else =>`, so a new case is a " ++
+                "compile error (switches on integers: lint-allow with the reason)",
         };
     }
 
@@ -86,6 +131,16 @@ pub const history_phrases = [_][]const u8{
 /// `long-equation` asks for expr.eval.
 pub const max_algebra_calls = 2;
 
+/// Most lines of code (non-blank, non-comment) in one function body.
+pub const max_function_lines = 60;
+
+/// Deepest nesting of control-flow blocks (if, else, for, while, switch
+/// prongs, catch/orelse blocks, labelled blocks) inside one function.
+pub const max_nesting = 4;
+
+/// Allocator methods that `alloc-cleanup` follows.
+const alloc_methods = [_][]const u8{ "alloc", "alignedAlloc", "allocSentinel", "create", "dupe", "dupeZ" };
+
 /// Functions whose conventional names say what they do.
 const self_documenting_fns = [_][]const u8{ "init", "deinit", "lessThan", "format" };
 
@@ -104,14 +159,19 @@ pub fn lintSource(gpa: std.mem.Allocator, source: [:0]const u8, out: *std.ArrayL
         .out = .empty,
         .allows = .empty,
         .tests = .empty,
+        .bodies = .empty,
     };
     defer l.out.deinit(gpa);
     defer l.allows.deinit(gpa);
     defer l.tests.deinit(gpa);
+    defer l.bodies.deinit(gpa);
 
     try l.collectTestRanges();
+    try l.collectFunctionBodies();
     try l.scanComments();
     try l.scanTokens();
+    try l.checkFormat();
+    try l.checkFunctions();
 
     std.mem.sort(Finding, l.out.items, {}, struct {
         fn lessThan(_: void, a: Finding, b: Finding) bool {
@@ -124,9 +184,12 @@ pub fn lintSource(gpa: std.mem.Allocator, source: [:0]const u8, out: *std.ArrayL
 }
 
 /// A `lint-allow` comment covers its own line, or, when it stands alone on
-/// its line, the next one.
+/// its line, the next one; `lint-allow-file` (line 0) covers every line.
 const Allow = struct { line: usize, rule: Rule };
 const TokenRange = struct { first: Ast.TokenIndex, last: Ast.TokenIndex };
+
+/// A function body: its braces and the name token.
+const Body = struct { lbrace: usize, rbrace: usize, name: usize, returns_type: bool };
 
 const Linter = struct {
     gpa: std.mem.Allocator,
@@ -137,6 +200,7 @@ const Linter = struct {
     out: std.ArrayList(Finding),
     allows: std.ArrayList(Allow),
     tests: std.ArrayList(TokenRange),
+    bodies: std.ArrayList(Body),
 
     /// Test code: test blocks, and test helpers, which follow std.testing
     /// in being named `expect...`.
@@ -156,6 +220,24 @@ const Linter = struct {
         return l.tags[t + 1] == .identifier and std.mem.startsWith(u8, l.text(@intCast(t + 1)), "expect");
     }
 
+    fn collectFunctionBodies(l: *Linter) !void {
+        for (l.tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .fn_decl) continue;
+            const node: Ast.Node.Index = @enumFromInt(i);
+            const body = l.tree.nodeData(node).node_and_node[1];
+            const lbrace: usize = l.tree.firstToken(body);
+            var name: usize = l.tree.firstToken(node);
+            while (name < lbrace and l.tags[name] != .keyword_fn) name += 1;
+            name += 1;
+            try l.bodies.append(l.gpa, .{
+                .lbrace = lbrace,
+                .rbrace = l.tree.lastToken(body),
+                .name = name,
+                .returns_type = l.isIdent(lbrace - 1, "type"),
+            });
+        }
+    }
+
     fn inTest(l: *const Linter, tok: Ast.TokenIndex) bool {
         for (l.tests.items) |r| {
             if (tok >= r.first and tok <= r.last) return true;
@@ -165,7 +247,7 @@ const Linter = struct {
 
     fn allowed(l: *const Linter, f: Finding) bool {
         for (l.allows.items) |a| {
-            if (a.rule == f.rule and a.line == f.line) return true;
+            if (a.rule == f.rule and (a.line == f.line or a.line == 0)) return true;
         }
         return false;
     }
@@ -209,6 +291,14 @@ const Linter = struct {
 
     fn checkComment(l: *Linter, start: usize, end: usize) !void {
         const body = l.source[start..end];
+        if (std.mem.indexOf(u8, body, "lint-allow-file:")) |k| {
+            var it = std.mem.tokenizeAny(u8, body[k + "lint-allow-file:".len ..], " ,\t");
+            while (it.next()) |word| {
+                const r = Rule.fromName(word) orelse break;
+                try l.allows.append(l.gpa, .{ .line = 0, .rule = r });
+            }
+            return;
+        }
         if (std.mem.indexOf(u8, body, "lint-allow:")) |k| {
             var it = std.mem.tokenizeAny(u8, body[k + "lint-allow:".len ..], " ,\t");
             const pos = lineColumn(l.source, start);
@@ -248,10 +338,240 @@ const Linter = struct {
                         try l.report(l.starts[i], .debug_print_outside_test, "std.debug.print outside a test", "");
                     }
                 },
-                .keyword_const, .keyword_var => try l.checkCarterName(i),
+                .keyword_const, .keyword_var => {
+                    try l.checkCarterName(i);
+                    if (!l.inTest(tok)) try l.checkAllocCleanup(i);
+                },
                 .keyword_pub => try l.checkPubDoc(i),
+                .keyword_catch => if (!l.inTest(tok)) try l.checkCatchUnreachable(i),
+                .equal_equal, .bang_equal => if (!l.inTest(tok)) try l.checkFloatEquality(i),
+                .keyword_else => if (!l.inTest(tok) and i + 1 < l.tags.len and l.tags[i + 1] == .equal_angle_bracket_right) {
+                    try l.report(l.starts[i], .else_prong, "`else =>` hides new cases: list them", "");
+                },
+                .builtin => if (std.mem.eql(u8, l.text(tok), "@setRuntimeSafety") and l.isIdent(i + 2, "false")) {
+                    try l.report(l.starts[i], .no_safety_off, "runtime safety switched off", "");
+                },
                 else => {},
             }
+        }
+    }
+
+    /// `catch unreachable` or `catch |e| unreachable`, unless the statement
+    /// is evaluated at comptime.
+    fn checkCatchUnreachable(l: *Linter, i: usize) !void {
+        var j = i + 1;
+        if (j < l.tags.len and l.tags[j] == .pipe) j += 3;
+        if (j >= l.tags.len or l.tags[j] != .keyword_unreachable) return;
+        var k = i;
+        while (k > 0) : (k -= 1) {
+            switch (l.tags[k - 1]) {
+                .semicolon, .l_brace, .r_brace => break,
+                .keyword_comptime => return,
+                else => {},
+            }
+        }
+        try l.report(l.starts[i], .catch_unreachable, "`catch unreachable` is undefined behaviour in ReleaseFast", "");
+    }
+
+    fn isFloatLiteral(l: *const Linter, tok: usize) bool {
+        if (tok >= l.tags.len or l.tags[tok] != .number_literal) return false;
+        const t = l.text(@intCast(tok));
+        if (std.mem.startsWith(u8, t, "0x") or std.mem.startsWith(u8, t, "0b") or std.mem.startsWith(u8, t, "0o")) return false;
+        return std.mem.indexOfAny(u8, t, ".eE") != null;
+    }
+
+    /// `x == 1.5`, `0.0 != y`, `x == -1e-3`; exact `0` is allowed.
+    fn checkFloatEquality(l: *Linter, i: usize) !void {
+        const rhs = if (i + 1 < l.tags.len and l.tags[i + 1] == .minus) i + 2 else i + 1;
+        const literal = if (l.isFloatLiteral(rhs)) rhs else if (i > 0 and l.isFloatLiteral(i - 1)) i - 1 else return;
+        const t = l.text(@intCast(literal));
+        if (std.fmt.parseFloat(f64, t) catch 1 == 0) return;
+        try l.report(l.starts[i], .float_equality, "exact comparison with a float literal", "");
+    }
+
+    /// `const x = try a.alloc(...);` must be followed by a `defer` or
+    /// `errdefer` that names x before the next `try`, the end of the block,
+    /// or a `return`.
+    fn checkAllocCleanup(l: *Linter, i: usize) !void {
+        if (i + 2 >= l.tags.len or l.tags[i + 1] != .identifier) return;
+        const name = l.text(@intCast(i + 1));
+        // The statement: tokens up to the `;` at depth 0.
+        var end = i;
+        var depth: isize = 0;
+        var has_try = false;
+        var allocates = false;
+        while (end < l.tags.len) : (end += 1) {
+            switch (l.tags[end]) {
+                .l_paren, .l_brace, .l_bracket => depth += 1,
+                .r_paren, .r_brace, .r_bracket => depth -= 1,
+                .semicolon => if (depth == 0) break,
+                .keyword_try => has_try = true,
+                .period => if (end + 2 < l.tags.len and l.tags[end + 1] == .identifier and l.tags[end + 2] == .l_paren) {
+                    for (alloc_methods) |m| {
+                        if (std.mem.eql(u8, l.text(@intCast(end + 1)), m)) allocates = true;
+                    }
+                },
+                else => {},
+            }
+            if (depth < 0) return;
+        }
+        if (!has_try or !allocates) return;
+        // What follows, in the same block.
+        depth = 0;
+        var k = end + 1;
+        while (k < l.tags.len) : (k += 1) {
+            switch (l.tags[k]) {
+                .l_brace => depth += 1,
+                .r_brace => {
+                    depth -= 1;
+                    if (depth < 0) return;
+                },
+                .keyword_return => if (depth == 0) return,
+                .keyword_defer, .keyword_errdefer => if (l.statementNames(k, name)) return,
+                .keyword_try => break,
+                else => {},
+            }
+        }
+        try l.report(l.starts[i + 1], .alloc_cleanup, "allocation without defer/errdefer cleanup before the next `try`", "");
+    }
+
+    /// Whether the defer/errdefer statement at `k` mentions `name`.
+    fn statementNames(l: *const Linter, k: usize, name: []const u8) bool {
+        var depth: isize = 0;
+        var j = k + 1;
+        while (j < l.tags.len) : (j += 1) {
+            switch (l.tags[j]) {
+                .l_paren, .l_brace, .l_bracket => depth += 1,
+                .r_paren, .r_brace, .r_bracket => {
+                    depth -= 1;
+                    if (depth < 0) return false;
+                    if (depth == 0 and l.tags[j] == .r_brace) return false;
+                },
+                .semicolon => if (depth == 0) return false,
+                .identifier => if (std.mem.eql(u8, l.text(@intCast(j)), name)) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    // ---- whole-file and per-function checks ---------------------------------
+
+    fn checkFormat(l: *Linter) !void {
+        if (l.tree.errors.len > 0) return;
+        const rendered = try l.tree.renderAlloc(l.gpa);
+        defer l.gpa.free(rendered);
+        if (std.mem.eql(u8, rendered, l.source)) return;
+        const n = @min(rendered.len, l.source.len);
+        const diff = std.mem.indexOfDiff(u8, rendered[0..n], l.source[0..n]) orelse n;
+        const line_start = if (std.mem.lastIndexOfScalar(u8, l.source[0..diff], '\n')) |k| k + 1 else 0;
+        try l.report(line_start, .fmt, "not formatted: run zig fmt", "");
+    }
+
+    fn checkFunctions(l: *Linter) !void {
+        for (l.bodies.items) |b| {
+            if (l.inTest(@intCast(b.lbrace))) continue;
+            if (std.mem.eql(u8, l.text(@intCast(b.name)), "deinit")) {
+                for (b.name..b.lbrace) |k| {
+                    if (l.tags[k] == .bang) {
+                        try l.report(l.starts[b.name], .fallible_deinit, "deinit returns an error union", "");
+                        break;
+                    }
+                }
+            }
+            if (b.returns_type) continue;
+            if (l.codeLines(b.lbrace, b.rbrace) > max_function_lines) {
+                try l.report(l.starts[b.name], .long_function, "function longer than the limit: split it", "");
+            }
+            try l.checkNesting(b);
+        }
+    }
+
+    /// Distinct source lines holding code tokens between two tokens,
+    /// leaving out nested function bodies (checked on their own).
+    fn codeLines(l: *const Linter, from: usize, to: usize) usize {
+        var n: usize = 0;
+        var last_line: usize = 0;
+        var k = from;
+        while (k <= to) : (k += 1) {
+            if (k != from and l.tags[k] == .l_brace) {
+                if (l.bodyAt(k)) |inner| {
+                    k = inner.rbrace;
+                    continue;
+                }
+            }
+            if (l.tags[k] == .doc_comment) continue;
+            const line = lineColumn(l.source, l.starts[k]).line;
+            if (line != last_line) n += 1;
+            last_line = line;
+        }
+        return n;
+    }
+
+    /// Control-flow blocks open with `{` after `)` (if, while, for, but not
+    /// switch), a capture `|x|`, `else`, `=>`, a label `:`, `catch` or
+    /// `orelse`. Nested function bodies are checked on their own.
+    fn checkNesting(l: *Linter, b: Body) !void {
+        var stack: std.ArrayList(bool) = .empty;
+        defer stack.deinit(l.gpa);
+        var depth: usize = 0;
+        var k = b.lbrace + 1;
+        while (k < b.rbrace) : (k += 1) {
+            switch (l.tags[k]) {
+                .l_brace => {
+                    // Skip nested function bodies.
+                    if (l.bodyAt(k)) |inner| {
+                        k = inner.rbrace;
+                        continue;
+                    }
+                    const control = l.isControlBrace(k);
+                    try stack.append(l.gpa, control);
+                    if (control) {
+                        depth += 1;
+                        if (depth > max_nesting) {
+                            try l.report(l.starts[k], .deep_nesting, "control flow nested too deeply: extract a function", "");
+                            return;
+                        }
+                    }
+                },
+                .r_brace => if (stack.pop()) |control| {
+                    if (control) depth -= 1;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn bodyAt(l: *const Linter, lbrace: usize) ?Body {
+        for (l.bodies.items) |b| {
+            if (b.lbrace == lbrace) return b;
+        }
+        return null;
+    }
+
+    fn isControlBrace(l: *const Linter, k: usize) bool {
+        if (k == 0) return false;
+        return switch (l.tags[k - 1]) {
+            .pipe, .keyword_else, .equal_angle_bracket_right, .colon, .keyword_catch, .keyword_orelse => true,
+            .r_paren => !l.isSwitchParen(k - 1),
+            else => false,
+        };
+    }
+
+    /// Whether the `)` at `r` closes `switch (...)`.
+    fn isSwitchParen(l: *const Linter, r: usize) bool {
+        var depth: usize = 0;
+        var k = r;
+        while (true) : (k -= 1) {
+            switch (l.tags[k]) {
+                .r_paren => depth += 1,
+                .l_paren => {
+                    depth -= 1;
+                    if (depth == 0) return k > 0 and l.tags[k - 1] == .keyword_switch;
+                },
+                else => {},
+            }
+            if (k == 0) return false;
         }
     }
 
@@ -386,7 +706,8 @@ pub fn main() !void {
                 const r: Rule = @enumFromInt(f.value);
                 try w.print("  {s:<26} {s}\n", .{ r.name(), r.description() });
             }
-            try w.writeAll("\nSuppress one finding with `// lint-allow: <rule>` at the end of its line or on the line above.\n");
+            try w.writeAll("\nSuppress one finding with `// lint-allow: <rule>` at the end of its line or on the line above,\n" ++
+                "or a rule for a whole file with `// lint-allow-file: <rule> <reason>`.\n");
             try w.flush();
             return;
         }
@@ -454,7 +775,11 @@ fn expectRules(source: [:0]const u8, expected: []const Rule) !void {
     try lintSource(testing.allocator, source, &found);
     var got: std.ArrayList(Rule) = .empty;
     defer got.deinit(testing.allocator);
-    for (found.items) |f| try got.append(testing.allocator, f.rule);
+    // Snippets are not zig fmt output unless the test is about fmt.
+    const check_fmt = std.mem.indexOfScalar(Rule, expected, .fmt) != null;
+    for (found.items) |f| {
+        if (f.rule != .fmt or check_fmt) try got.append(testing.allocator, f.rule);
+    }
     try testing.expectEqualSlices(Rule, expected, got.items);
 }
 
@@ -532,6 +857,109 @@ test "long T.Algebra expressions, outside tests" {
     , &.{ .long_equation, .long_equation });
 }
 
+test "fmt: unformatted files" {
+    try expectRules("const x  = 1;\n", &.{.fmt});
+    try expectRules("const x = 1;\n", &.{});
+}
+
+test "catch unreachable, except at comptime" {
+    try expectRules(
+        \\fn f() void {
+        \\    g() catch unreachable;
+        \\    g() catch |e| unreachable;
+        \\    const n = comptime std.fmt.parseInt(u8, "1", 10) catch unreachable;
+        \\    g() catch |err| switch (err) {};
+        \\    _ = n;
+        \\}
+    , &.{ .catch_unreachable, .catch_unreachable });
+}
+
+test "float equality against literals; exact zero is allowed" {
+    try expectRules(
+        \\fn f(x: f64, y: f64) bool {
+        \\    return x == 1.5 or 2e3 != y or x == -0.25 or x == 0 or x == 0.0 or y == 3;
+        \\}
+    , &.{ .float_equality, .float_equality, .float_equality });
+}
+
+test "allocations need cleanup before the next try" {
+    try expectRules(
+        \\fn f(a: Allocator) !Thing {
+        \\    const good = try a.alloc(f64, 4);
+        \\    defer a.free(good);
+        \\    const owned = try a.alloc(f64, 4);
+        \\    errdefer a.free(owned);
+        \\    const leaky = try a.alloc(f64, 4);
+        \\    try g();
+        \\    const last = try a.dupe(u8, "x");
+        \\    return .{ owned, leaky, last };
+        \\}
+    , &.{.alloc_cleanup});
+}
+
+test "deinit cannot fail" {
+    try expectRules(
+        \\fn deinit(self: S) !void {
+        \\    _ = self;
+        \\}
+        \\fn close(self: S) !void {
+        \\    _ = self;
+        \\}
+    , &.{.fallible_deinit});
+}
+
+test "runtime safety stays on" {
+    try expectRules(
+        \\fn f() void {
+        \\    @setRuntimeSafety(false);
+        \\    @setRuntimeSafety(true);
+        \\}
+    , &.{.no_safety_off});
+}
+
+test "else prongs hide new cases" {
+    try expectRules(
+        \\fn f(k: Kind) u8 {
+        \\    return switch (k) {
+        \\        .a => 1,
+        \\        else => 2,
+        \\    };
+        \\}
+    , &.{.else_prong});
+}
+
+test "deep nesting counts control blocks, not literals or switch bodies" {
+    try expectRules(
+        \\fn f(xs: []u8) void {
+        \\    for (xs) |x| {
+        \\        if (x > 0) {
+        \\            while (true) {
+        \\                switch (x) {
+        \\                    1 => {
+        \\                        const s = .{ .a = 1 };
+        \\                        _ = s;
+        \\                    },
+        \\                    2 => {
+        \\                        if (x == 2) {
+        \\                            return;
+        \\                        }
+        \\                    },
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    , &.{.deep_nesting});
+}
+
+test "long functions; type-returning functions are exempt" {
+    const body = "    x += 1;\n" ** (max_function_lines + 1);
+    try expectRules("fn f() void {\n    var x: u8 = 0;\n" ++ body ++ "}\n", &.{.long_function});
+    try expectRules("fn F() type {\n    var x: u8 = 0;\n" ++ body ++ "    return struct {};\n}\n", &.{});
+    // A local struct's methods are separate functions.
+    try expectRules("fn f() void {\n    const S = struct {\n        fn g() void {\n            var x: u8 = 0;\n" ++ body ++ "        }\n    };\n    _ = S;\n}\n", &.{.long_function});
+}
+
 test "lint-allow suppresses one rule on its line or the next" {
     try expectRules(
         \\fn f() void {
@@ -542,6 +970,17 @@ test "lint-allow suppresses one rule on its line or the next" {
         \\    _ = .{ &a, &b, &c };
         \\}
     , &.{.no_undefined});
+}
+
+test "lint-allow-file covers the whole file" {
+    try expectRules(
+        \\// lint-allow-file: no-undefined buffers filled by the next call
+        \\fn f() void {
+        \\    var a: [2]f64 = undefined;
+        \\    var b: [2]f64 = undefined;
+        \\    _ = .{ &a, &b };
+        \\}
+    , &.{});
 }
 
 test "findWord respects word boundaries and case" {

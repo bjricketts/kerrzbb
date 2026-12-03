@@ -312,7 +312,7 @@ inline fn evalNode(comptime N: type, args: anytype) NodeType(N, @TypeOf(args)) {
                 .sub => l - r,
                 .mul => l * r,
                 .div => l / r,
-                else => unreachable,
+                .num, .name, .neg, .pow, .call => unreachable,
             };
             const A = Out.Algebra;
             const lv = promoteTo(Out, l);
@@ -322,7 +322,7 @@ inline fn evalNode(comptime N: type, args: anytype) NodeType(N, @TypeOf(args)) {
                 .sub => A.sub(lv, rv),
                 .mul => A.mult(lv, rv),
                 .div => A.div(lv, rv),
-                else => unreachable,
+                .num, .name, .neg, .pow, .call => unreachable,
             };
         },
     }

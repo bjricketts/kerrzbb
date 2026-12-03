@@ -138,21 +138,35 @@ pub fn solve(
     eta: T,
     plunging: ?plunge.Disc(T),
 ) Error!Profile(T) {
-    const A = T.Algebra;
     const n = kernel.n();
     const total = kernel.total();
-    const m = total - n;
     const nodes = kernel.nodes;
-    const a = kernel.a;
-    const r_in = kernel.r_in;
 
-    // D: F_S(node i) = P_i * sum_j trap[i, j] (E - Omega L)_j r_j S_j.
-    const d = try allocator.alloc(T, n * n);
-    defer allocator.free(d);
-    @memset(d, .zero);
     const locs = try allocator.alloc(CircularFrame(T), n);
     defer allocator.free(locs);
-    for (locs, nodes) |*l, r| l.* = CircularFrame(T).init(r, a);
+    for (locs, nodes) |*l, r| l.* = CircularFrame(T).init(r, kernel.a);
+
+    const d = try stressMatrix(T, allocator, nodes, locs);
+    defer allocator.free(d);
+    const mat = try systemMatrix(T, allocator, kernel, d);
+    defer allocator.free(mat);
+
+    // The source: ftilde_0 on the disc, the intrinsic plunging flux inside.
+    const sol = try allocator.alloc(T, total);
+    defer allocator.free(sol);
+    for (sol[0..n], nodes) |*x, r| x.* = disc.fluxNoReturn(T, r, kernel.a, kernel.r_in, eta);
+    for (sol[n..], kernel.inner_nodes) |*x, r| x.* = if (plunging) |p| p.flux(r) else .zero;
+    try luSolve(T, mat, sol, total);
+
+    return profileFromSolution(T, allocator, kernel, eta, locs, sol);
+}
+
+/// D (n x n): F_S(node i) = P_i sum_j trap[i, j] (E - Omega L)_j r_j S_j,
+/// with the trapezoid rule on [r_in, r_i].
+fn stressMatrix(comptime T: type, allocator: std.mem.Allocator, nodes: []const T, locs: []const CircularFrame(T)) Error![]T {
+    const n = nodes.len;
+    const d = try allocator.alloc(T, n * n);
+    @memset(d, .zero);
     for (1..n) |i| {
         const p = locs[i].stressPrefactor();
         for (0..i) |j| {
@@ -169,11 +183,15 @@ pub fn solve(
             }
         }
     }
+    return d;
+}
 
-    // M = I - K_in - D K_S (no stress on the inner rows), rhs = ftilde_0
-    // on the disc and the intrinsic plunging flux on the inner nodes.
+/// M = I - K_in - D K_S, with no stress on the plunging (inner) rows.
+fn systemMatrix(comptime T: type, allocator: std.mem.Allocator, kernel: Kernel(T), d: []const T) Error![]T {
+    const A = T.Algebra;
+    const n = kernel.n();
+    const total = kernel.total();
     const mat = try allocator.alloc(T, total * total);
-    defer allocator.free(mat);
     for (0..total) |i| for (0..total) |j| {
         var v = kernel.k_in[i * total + j];
         if (i < n) {
@@ -185,11 +203,24 @@ pub fn solve(
         if (i == j) v = A.add(v, .one);
         mat[i * total + j] = v;
     };
-    const sol = try allocator.alloc(T, total);
-    defer allocator.free(sol);
-    for (sol[0..n], nodes) |*x, r| x.* = disc.fluxNoReturn(T, r, a, r_in, eta);
-    for (sol[n..], kernel.inner_nodes) |*x, r| x.* = if (plunging) |p| p.flux(r) else .zero;
-    try luSolve(T, mat, sol, total);
+    return mat;
+}
+
+/// The profile from the solved flux `sol` (disc nodes, then inner nodes):
+/// F_in = K_in sol everywhere, S = K_S sol on the disc, and the running
+/// trapezoid integral of (E - Omega L) r S for F_S.
+fn profileFromSolution(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    kernel: Kernel(T),
+    eta: T,
+    locs: []const CircularFrame(T),
+    sol: []const T,
+) Error!Profile(T) {
+    const A = T.Algebra;
+    const n = kernel.n();
+    const total = kernel.total();
+    const nodes = kernel.nodes;
 
     const u = try allocator.dupe(T, sol[0..n]);
     errdefer allocator.free(u);
@@ -197,7 +228,7 @@ pub fn solve(
     errdefer allocator.free(inner_f_out);
     const in = try allocator.alloc(T, n);
     errdefer allocator.free(in);
-    const inner_f_in = try allocator.alloc(T, m);
+    const inner_f_in = try allocator.alloc(T, total - n);
     errdefer allocator.free(inner_f_in);
     const stress = try allocator.alloc(T, n);
     errdefer allocator.free(stress);
@@ -234,8 +265,8 @@ pub fn solve(
     const inner_copy = try allocator.dupe(T, kernel.inner_nodes);
     return .{
         .allocator = allocator,
-        .a = a,
-        .r_in = r_in,
+        .a = kernel.a,
+        .r_in = kernel.r_in,
         .eta = eta,
         .nodes = nodes_copy,
         .f_out = u,
