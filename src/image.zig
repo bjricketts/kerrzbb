@@ -42,10 +42,13 @@ const D1 = kerrz.DualNumber(f64, 1);
 /// kerrz's geodesic solutions lose accuracy as a -> 0, so smaller spins are
 /// rejected.
 pub const min_abs_spin: f64 = 1e-3;
+/// Largest |a| accepted.
 pub const max_abs_spin: f64 = 0.9999;
 /// Nearly tangent rays lose precision in kerrz beyond this inclination.
 pub const max_inclination: f64 = std.math.degreesToRadians(89.0);
 
+/// Errors of the image construction: parameters outside the supported
+/// ranges, an image-plane contour that cannot be found, invalid options.
 pub const Error = error{
     SpinOutOfRange,
     InclinationOutOfRange,
@@ -54,6 +57,8 @@ pub const Error = error{
     InvalidOptions,
 } || std.mem.Allocator.Error;
 
+/// One image-plane sample: a patch of the observer's sky, where its ray
+/// meets the disc, and the redshift and emission angle there.
 pub fn Sample(comptime T: type) type {
     return struct {
         /// Solid-angle weight d alpha d beta, in r_g^2.
@@ -71,6 +76,7 @@ pub fn Sample(comptime T: type) type {
     };
 }
 
+/// Resolution of the boundary-fitted image (B1) and the observer.
 pub const Options = struct {
     /// Image-plane angles (trapezoid rule, spectrally accurate for periodic
     /// integrands).
@@ -336,6 +342,8 @@ fn outerSamples(
     }
 }
 
+/// Number of samples `traceImage` returns for `opts` (n_theta image angles,
+/// each with the strong-field and weak-field samples).
 pub fn sampleCount(opts: Options) usize {
     return opts.n_theta * (strongCount(opts) + opts.n_outer);
 }
@@ -445,6 +453,8 @@ pub fn traceImage(
     return out;
 }
 
+/// Resolution of the fixed polar pixel grid (B2), the independent check
+/// on `traceImage`.
 pub const PixelOptions = struct {
     n_theta: usize = 512,
     n_rho: usize = 1024,

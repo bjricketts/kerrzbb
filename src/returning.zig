@@ -46,6 +46,8 @@ const frames = @import("returning/frames.zig");
 const kernel_mod = @import("returning/kernel.zig");
 const solve_mod = @import("returning/solve.zig");
 
+/// Grids of the returning-radiation kernel and the plunging-region
+/// switches.
 pub const Options = struct {
     /// Radial nodes between r_in and r_max, clustered toward r_in.
     n_radii: usize = 48,
@@ -74,6 +76,8 @@ pub const Options = struct {
     irradiate_plunging: bool = true,
 };
 
+/// Errors of building and solving the kernel: allocation, or a singular
+/// linear system.
 pub const Error = std.mem.Allocator.Error || error{SingularSystem};
 
 const CircularFrame = frames.CircularFrame;
@@ -125,6 +129,7 @@ fn budget(profile: Profile(D0), a: f64) Budget {
     const Em = struct {
         p: Profile(D0),
         a: f64,
+        /// Integrand of the emitted energy: E F_out.
         pub fn h(self: @This(), r: f64) f64 {
             const l = CircularFrame(D0).init(.promote(r), .promote(self.a));
             return l.orb.energy.x * self.p.flux(.promote(r)).x;
@@ -133,6 +138,7 @@ fn budget(profile: Profile(D0), a: f64) Budget {
     const Ret = struct {
         p: Profile(D0),
         a: f64,
+        /// Integrand of the returned energy: E F_in - Omega S.
         pub fn h(self: @This(), r: f64) f64 {
             const l = CircularFrame(D0).init(.promote(r), .promote(self.a));
             return l.orb.energy.x * self.p.returningIn(.promote(r)).x - l.orb.omega.x * self.p.stressAt(.promote(r)).x;

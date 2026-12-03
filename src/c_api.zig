@@ -9,6 +9,8 @@ const kerrz = @import("kerrz");
 const Parameter = kerrzbb.Parameter;
 const n_parameters = @typeInfo(Parameter).@"enum".fields.len;
 
+/// Model parameters, as `kzbb_Params` in include/kerrzbb.h: XSPEC kerrbb
+/// conventions plus the plunging region. C ints are booleans (0 or 1).
 pub const Params = extern struct {
     eta: f64,
     a: f64,
@@ -28,6 +30,8 @@ pub const Params = extern struct {
     xi: f64,
 };
 
+/// Numerical options, as `kzbb_Options` in include/kerrzbb.h; obtain the
+/// defaults with `kzbb_default_options`.
 pub const Options = extern struct {
     n_theta: usize,
     n_rho: usize,
@@ -51,6 +55,7 @@ pub const Options = extern struct {
     n_plunge_psi: usize,
 };
 
+/// Status codes of the C functions, as `KZBB_*` in include/kerrzbb.h.
 pub const Status = enum(c_int) {
     success = 0,
     out_of_memory = 1,
@@ -325,6 +330,7 @@ export fn kzbb_status_string(code: c_int) [*:0]const u8 {
     };
 }
 
+/// The library version, a static string.
 pub export fn kzbb_version() [*:0]const u8 {
     return "0.1.0";
 }

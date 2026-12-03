@@ -69,6 +69,8 @@ pub fn EmissionModel(comptime T: type) type {
             if (self.plunging) |d| d.deinit();
         }
 
+        /// ftilde_out(r): the emitted flux at r, with returning radiation and the
+        /// plunging region when they are on.
         pub fn flux(self: Self, r: T) T {
             if (self.plunging) |d| {
                 const pr = self.profile orelse return d.flux(r);
@@ -81,6 +83,9 @@ pub fn EmissionModel(comptime T: type) type {
             return disc.fluxNoReturn(T, r, self.params.a, self.r_in, self.params.eta);
         }
 
+        /// The blackbody of one image sample of solid angle `area`: its flux f,
+        /// weight N0 area Upsilon, and x0 = E / kT_obs per keV. Null where the
+        /// disc does not emit.
         pub fn emitter(self: Self, area: T, r: T, g: T, cos_em: T) ?struct { f: T, weight: T, x0: T } {
             const f = self.flux(r);
             if (!(f.x > 0)) return null;

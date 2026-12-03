@@ -5,14 +5,22 @@ const std = @import("std");
 const eval = @import("expr.zig").eval;
 const kerrz = @import("kerrz");
 
-pub const G: f64 = 6.67430e-8; // cm^3 g^-1 s^-2
-pub const c: f64 = 2.99792458e10; // cm s^-1
-pub const h: f64 = 6.62607015e-27; // erg s
-pub const k_B: f64 = 1.380649e-16; // erg K^-1
-pub const sigma_SB: f64 = 5.670374419e-5; // erg cm^-2 s^-1 K^-4
-pub const M_sun: f64 = 1.98847e33; // g
-pub const kpc: f64 = 3.0856775814913673e21; // cm
-pub const keV: f64 = 1.602176634e-9; // erg
+/// Gravitational constant, cm^3 g^-1 s^-2.
+pub const G: f64 = 6.67430e-8;
+/// Speed of light, cm s^-1.
+pub const c: f64 = 2.99792458e10;
+/// Planck constant, erg s.
+pub const h: f64 = 6.62607015e-27;
+/// Boltzmann constant, erg K^-1.
+pub const k_B: f64 = 1.380649e-16;
+/// Stefan-Boltzmann constant, erg cm^-2 s^-1 K^-4.
+pub const sigma_SB: f64 = 5.670374419e-5;
+/// Solar mass, g.
+pub const M_sun: f64 = 1.98847e33;
+/// Kiloparsec, cm.
+pub const kpc: f64 = 3.0856775814913673e21;
+/// Kiloelectronvolt, erg.
+pub const keV: f64 = 1.602176634e-9;
 
 /// Gravitational radius GM/c^2 of one solar mass in cm.
 pub const r_g_sun: f64 = G * M_sun / (c * c);

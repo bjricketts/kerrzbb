@@ -110,6 +110,8 @@ pub fn Weights(comptime T: type) type {
     return struct { idx: [2]usize, w: [2]T };
 }
 
+/// The interpolation weights of F_out at `r` on `nodes`: r^3 F_out linear
+/// in log r between nodes, F_out ~ r^-3 beyond the last one.
 pub fn weights(comptime T: type, nodes: []const T, r: T) Weights(T) {
     const A = T.Algebra;
     const none = std.math.maxInt(usize);
@@ -157,6 +159,8 @@ pub fn Ray(comptime T: type) type {
         /// infinity) at a finite radius.
         crossed: bool,
 
+        /// Launch the backward ray at angles (psi, chi) in the absorber's frame
+        /// and trace it to where it left the disc.
         pub fn trace(
             metric: kerrz.KerrMetric(T),
             absorber: Absorber(T),

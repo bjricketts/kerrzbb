@@ -102,6 +102,8 @@ fn checkPlungeOptions(comptime T: type, params: Params(T), opts: Options) Error!
     }
 }
 
+/// Numerical options of the whole model: image, returning radiation,
+/// plunging region and energy integration.
 pub const Options = struct {
     image: image.Options = .{},
     /// Grids for the returning-radiation kernel (used when
@@ -128,6 +130,8 @@ pub const Options = struct {
     n_energy: usize = 4,
 };
 
+/// Errors of the spectrum: those of the image and the returning
+/// radiation, plus parameters the options cannot support.
 pub const Error = image.Error || returning.Error || error{
     InnerRadiusBelowIsco,
     InvalidParameter,
@@ -290,6 +294,7 @@ pub fn Spectrum(comptime T: type) type {
                 // The kernel carries the geometry slots; lift it onto T.
                 const Lift = struct {
                     p: Params(T),
+                    /// Lift a kernel entry onto T.
                     pub fn apply(self: @This(), q: G) T {
                         return lift(T, q, self.p);
                     }
@@ -452,6 +457,8 @@ pub fn imageSamples(
     return out;
 }
 
+/// Photon flux per energy bin (photons cm^-2 s^-1) between `edges` (keV),
+/// without a cache: the one-call form of `Spectrum`.
 pub fn photonFlux(
     comptime T: type,
     allocator: std.mem.Allocator,

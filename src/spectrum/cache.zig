@@ -30,11 +30,14 @@ pub const Cache = struct {
         self.dual.clear(self.allocator);
     }
 
+    /// The entries for geometry type G: value-only, or carrying the
+    /// derivatives of the geometry parameters.
     pub fn entries(self: *Cache, comptime G: type) *Entries(G) {
         return if (G == D0) &self.plain else &self.dual;
     }
 };
 
+/// What the cached image depends on.
 pub const GeometryKey = struct {
     a: f64,
     incl: f64,
@@ -42,6 +45,7 @@ pub const GeometryKey = struct {
     opts: image.Options,
 };
 
+/// What the cached returning-radiation kernel depends on.
 pub const KernelKey = struct {
     a: f64,
     r_in: ?f64,
@@ -49,6 +53,8 @@ pub const KernelKey = struct {
     opts: returning.Options,
 };
 
+/// The cached image and kernel for one geometry type G, each with the
+/// key it was computed for.
 pub fn Entries(comptime G: type) type {
     return struct {
         const Self = @This();

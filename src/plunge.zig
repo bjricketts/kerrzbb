@@ -44,6 +44,7 @@ const disc = @import("disc.zig");
 const constants = @import("constants.zig");
 const eval = @import("expr.zig").eval;
 
+/// Parameters of the plunging region (fullkerr's), with derivatives in T.
 pub fn Parameters(comptime T: type) type {
     return struct {
         /// ISCO stress parameter delta_J (fullkerr), >= 0.
@@ -54,12 +55,16 @@ pub fn Parameters(comptime T: type) type {
         /// (fullkerr chi / xi), >= 0.
         xi: T,
 
+        /// Whether the parameters are in range: delta_J >= 0, f_col,I > 0,
+        /// xi >= 0.
         pub fn valid(self: @This()) bool {
             return self.delta_j.x >= 0 and self.fcol_isco.x > 0 and self.xi.x >= 0;
         }
     };
 }
 
+/// Settings of the intra-ISCO solution: the ISCO boundary condition and
+/// the integration of the adiabatic ODE.
 pub const Options = struct {
     /// Shakura-Sunyaev alpha, which sets the radial velocity at the ISCO,
     /// alpha^(1/2) c_s,I (fullkerr hard-codes 0.1).
@@ -208,6 +213,7 @@ pub fn Disc(comptime T: type) type {
             return eval("(1 + eta) * mdot", .{ .eta = self.eta, .mdot = mdot });
         }
 
+        /// Whether `r` lies inside the ISCO, in the plunging region.
         pub fn inside(self: Self, r: T) bool {
             return r.x < self.r_isco.x;
         }

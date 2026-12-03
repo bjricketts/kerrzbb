@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+/// Most threads `forRange` uses.
 pub const max_threads = 64;
 
 /// Number of threads to use for `requested` (0 means one per CPU).

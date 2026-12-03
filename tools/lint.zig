@@ -21,6 +21,7 @@
 const std = @import("std");
 const Ast = std.zig.Ast;
 
+/// The rules; `--help` lists them with their descriptions.
 pub const Rule = enum {
     no_undefined,
     debug_print_outside_test,
@@ -38,6 +39,7 @@ pub const Rule = enum {
     no_safety_off,
     else_prong,
 
+    /// The rule's name in output and in `lint-allow` comments.
     pub fn name(r: Rule) []const u8 {
         return switch (r) {
             .no_undefined => "no-undefined",
@@ -58,6 +60,7 @@ pub const Rule = enum {
         };
     }
 
+    /// What the rule asks for, for `--help`.
     pub fn description(r: Rule) []const u8 {
         return switch (r) {
             .no_undefined => "every variable starts with a defined value; use an optional when " ++
@@ -107,6 +110,7 @@ pub const Rule = enum {
     }
 };
 
+/// One rule violation at a position in a file.
 pub const Finding = struct {
     /// 1-based.
     line: usize,
@@ -685,6 +689,8 @@ fn lineColumn(source: []const u8, offset: usize) struct { line: usize, column: u
 
 // ---- command line -----------------------------------------------------------
 
+/// Lint the files and directories given on the command line (default
+/// src), print the findings, and exit with status 1 if there are any.
 pub fn main() !void {
     var gpa_state: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa_state.deinit();

@@ -18,6 +18,8 @@ const spectrum = @import("spectrum.zig");
 const image = @import("image.zig");
 
 pub const Options = spectrum.Options;
+/// Errors of `evaluate`: those of the spectrum, plus a Jacobian of the
+/// wrong size and inconsistent free parameters.
 pub const Error = spectrum.Error || error{
     JacobianSizeMismatch,
     FreeInnerRadiusWithoutValue,
@@ -43,12 +45,16 @@ pub const Parameter = enum {
     xi,
 };
 
+/// A set of free parameters, the columns of the Jacobian.
 pub const FreeSet = std.EnumSet(Parameter);
 
-/// The parameters of each mode (the most that can be free at once).
+/// The parameters of kerrbb mode (the most that can be free at once).
 pub const kerrbb_parameters = FreeSet.initMany(&.{ .eta, .a, .incl, .mass, .mdot, .distance, .fcol, .norm, .r_in });
+/// The parameters of plunging mode (the most that can be free at once).
 pub const plunging_parameters = FreeSet.initMany(&.{ .a, .incl, .mass, .mdot, .distance, .fcol, .norm, .delta_j, .fcol_isco, .xi });
 
+/// Model parameters in user units (XSPEC kerrbb conventions, plus the
+/// plunging region).
 pub const Params = struct {
     /// Torque parameter, >= 0.
     eta: f64 = 0,
@@ -79,6 +85,7 @@ pub const Params = struct {
     /// Colour-correction index inside the ISCO (plunging only), >= 0.
     xi: f64 = 0,
 
+    /// The value of parameter `p`.
     pub fn get(self: Params, p: Parameter) f64 {
         return switch (p) {
             .eta => self.eta,
