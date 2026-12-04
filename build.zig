@@ -115,4 +115,18 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_fullkerr_ref.addArgs(args);
     const fullkerr_ref_step = b.step("fullkerr-reference", "Plunging-mode spectra on fullkerr's energy grid (see validation/fullkerr_compare.py)");
     fullkerr_ref_step.dependOn(&run_fullkerr_ref.step);
+
+    const escaping = b.addExecutable(.{
+        .name = "escaping-flux",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("validation/escaping_flux.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kerrzbb", .module = mod }},
+        }),
+    });
+    const run_escaping = b.addRunArtifact(escaping);
+    if (b.args) |args| run_escaping.addArgs(args);
+    const escaping_step = b.step("escaping-flux", "Local emitted and escaping flux against radius (see validation/escaping_flux.py)");
+    escaping_step.dependOn(&run_escaping.step);
 }

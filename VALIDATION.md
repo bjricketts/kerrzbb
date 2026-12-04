@@ -25,6 +25,8 @@ comparisons with other codes and the numbers worth knowing.
     python validation/parameter_sweeps.py              # one-parameter sweeps and exact scaling checks
     python validation/disc_by_radius.py                # images and spectra resolved by emission radius
     python validation/plunging_diagnostics.py          # plunging region and rflag on/off
+    python validation/escaping_flux.py                 # emitted and escaping flux (Mummery et al. 2025, Fig. 2)
+    python validation/escaping_flux.py --returning     # the same with returning radiation
     python validation/benchmark.py                     # timings
 
 ## Against XSPEC kerrbb
@@ -187,6 +189,37 @@ Other plunging-region checks:
   disc's power and returns 12 % of it to the disc (4.5 % for the disc's own
   emission), raising the inner disc's F_in by 2.8× at the ISCO, 2.4× at
   2 r_isco and 1.7× at 20 r_isco.
+
+### Local emitted and escaping flux (Mummery et al. 2025, Fig. 2)
+
+`python validation/escaping_flux.py` (driving `zig build escaping-flux`)
+redraws that figure: M = 10 M☉, Ṁ = 0.1 L_Edd / (η(a) c²), δ_J = 0.053
+(finite) or 1e-4 (vanishing), and the escaping flux [1 − f•(r)] σT⁴, with f•
+the fraction of photons emitted at r (isotropic in the gas frame, circular
+outside the ISCO and plunging inside) that end in the horizon. The paper's
+axis is labelled erg s⁻¹ cm⁻² but its values are W m⁻² (fullkerr works in
+SI); the script plots W m⁻².
+
+Results (2026-12-03): the finite-stress Schwarzschild escaping flux peaks at
+1.10e20 W m⁻² at 3.9 r_g, the a = 0.9 vanishing-stress one at 1.09e20 at
+3.5 r_g, and the vanishing-stress Schwarzschild one at 1.35e19 at 9.7 r_g, as
+in the paper, with the same minimum (4e14 at 3.9 r_g) inside the ISCO.
+f• is below 10 % beyond 5 r_g and 1.6 % at 10.7 r_g (Schwarzschild),
+converged to 1 % wherever 1 − f• > 2e-5. Inside ~3 r_g the paper's
+vanishing-stress Schwarzschild curve follows the rest-frame flux rather than
+the escaping one: f• depends only on spin and radius, so both Schwarzschild
+curves must share it, and the paper's finite-stress curve implies
+1 − f• ≈ 1e-4 at 2.15 r_g (kerrzbb: 3e-4).
+
+With `--returning` the profiles include returning radiation, absorbed and
+re-emitted thermally by the disc and the plunging region (f• is unchanged).
+For Schwarzschild it changes σT⁴ by ≤ 0.1 % with finite stress and ≤ 4 %
+(just outside the ISCO) with vanishing stress. For a = 0.9 with vanishing
+stress it adds 5–6 % across the disc and dominates inside the ISCO, where the
+gas barely emits by itself: σT⁴ rises ×1.9 at 2.5 r_g, ×490 at 2.06 r_g and
+×4400 at 1.49 r_g, and the escaping flux stays near 4e19 W m⁻² down to
+~1.6 r_g instead of falling at the ISCO. (For a = 0.9 with δ_J = 0.053, not
+in the figure, it adds 15–30 % everywhere.)
 
 ## Cunningham transfer functions (2026-10, not rerun)
 

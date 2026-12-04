@@ -42,7 +42,8 @@ const kerrz = @import("kerrz");
 const disc = @import("disc.zig");
 const plunge = @import("plunge.zig");
 const quadrature = @import("quadrature.zig");
-const frames = @import("returning/frames.zig");
+/// Gas frames and photon energies measured in them.
+pub const frames = @import("returning/frames.zig");
 const kernel_mod = @import("returning/kernel.zig");
 const solve_mod = @import("returning/solve.zig");
 
