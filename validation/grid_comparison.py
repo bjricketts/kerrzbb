@@ -20,11 +20,19 @@ Outputs, in --out-dir (default validation/grid_comparison):
   grid_kerrzbb.npz   all spectra (both models) and the grids; reused on the
                      next run so plots can be redone with --plot-only
   metrics.csv        per node: largest deviation where E^2 N > threshold x
-                     peak, the energy where it occurs, and the photon-flux
-                     ratio over the same energies
+                     peak, the energy where it occurs, the photon-flux ratio
+                     over the same energies, and the photon-weighted mean and
+                     rms deviation and n_crit (see significance_rflag{r}.png)
   summary_rflag{r}.png
                      heatmaps of the largest deviation over (spin, incl),
                      one panel per (lflag, eta)
+  significance_rflag{r}.png
+                     photon-weighted significance over (spin, incl): the total
+                     counts in --weight-band (default 0.1-3 E_pk) at which the
+                     spectral-shape difference gives Delta chi^2 = 1 for Poisson
+                     data with the normalisation free (n_crit = 1 / wrms^2)
+  significance_cdf.png
+                     fraction of nodes with Delta chi^2 > 1 against total counts
   residual_vs_energy.png
                      percentiles over all nodes of kerrzbb / kerrbb - 1 against
                      E / E_pk, at the table energies
@@ -199,6 +207,43 @@ def node_metrics(energy, ref, ours, threshold):
     return dev[k], energy[good][k], ratio
 
 
+def weighted_metrics(energy, ref, ours, threshold, band):
+    """Photon-weighted deviation within E / E_pk in `band` (and E^2 N > threshold x peak).
+
+    Weights are the reference photon flux per table energy, w = E N / sum(E N)
+    (the table energies are uniform in ln E). Returns
+      wmean: sum w dev, the part a free normalisation absorbs;
+      wrms:  sqrt(sum w (dev - wmean)^2), the spectral-shape part;
+      n_crit = 1 / wrms^2: the total counts in the band at which the shape
+             difference alone gives Delta chi^2 = 1 for Poisson data with the
+             normalisation free. A fit with fewer counts cannot see it at 1 sigma.
+    """
+    p = energy**2 * ref
+    if not (np.isfinite(ours).all() and (p > 0).any()):
+        return np.nan, np.nan, np.nan
+    e_pk = energy[np.argmax(p)]
+    sel = ((ref > 0) & (p > threshold * p.max())
+           & (energy >= band[0] * e_pk) & (energy <= band[1] * e_pk))
+    if sel.sum() < 3:
+        return np.nan, np.nan, np.nan
+    w = energy[sel] * ref[sel]
+    w = w / w.sum()
+    dev = ours[sel] / ref[sel] - 1
+    wmean = np.sum(w * dev)
+    wrms = np.sqrt(np.sum(w * (dev - wmean) ** 2))
+    return wmean, wrms, (1.0 / wrms**2 if wrms > 0 else np.inf)
+
+
+def all_weighted(energy, ref, results, done, threshold, band):
+    shape = results.shape[:-1]
+    out = np.full((3,) + shape, np.nan)
+    for idx in np.ndindex(*shape):
+        if done[idx]:
+            out[(slice(None),) + idx] = weighted_metrics(
+                energy, ref[idx[0], idx[1]][idx[2:]], results[idx], threshold, band)
+    return out
+
+
 def all_metrics(eta, spin, incl, energy, ref, results, done, threshold):
     shape = results.shape[:-1]
     worst = np.full(shape, np.nan)
@@ -212,17 +257,19 @@ def all_metrics(eta, spin, incl, energy, ref, results, done, threshold):
     return worst, worst_e, ratio
 
 
-def write_csv(path, eta, spin, incl, done, worst, worst_e, ratio):
+def write_csv(path, eta, spin, incl, done, worst, worst_e, ratio, weighted):
+    wmean, wrms, n_crit = weighted
     with open(path, "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["rflag", "lflag", "eta", "a", "incl_deg", "max_dev", "E_at_max_keV",
-                    "flux_ratio"])
+                    "flux_ratio", "wmean_dev", "wrms_dev", "n_crit_counts"])
         for idx in np.ndindex(*worst.shape):
             if not done[idx]:
                 continue
             r, l, ie, ii, ia = idx
             w.writerow([r, l, f"{eta[ie]:g}", f"{spin[ia]:.6g}", f"{incl[ii]:g}",
-                        f"{worst[idx]:.4e}", f"{worst_e[idx]:.4g}", f"{ratio[idx]:.6f}"])
+                        f"{worst[idx]:.4e}", f"{worst_e[idx]:.4g}", f"{ratio[idx]:.6f}",
+                        f"{wmean[idx]:.4e}", f"{wrms[idx]:.4e}", f"{n_crit[idx]:.4e}"])
 
 
 # ----------------------------------------------------------------- plots
@@ -257,6 +304,88 @@ def plot_summary(path, rflag, eta, spin, incl, worst, done, threshold):
     fig.colorbar(im, ax=axes, shrink=0.8,
                  label=f"max |kerrzbb/kerrbb - 1| where $E^2N$ > {threshold:g} peak")
     fig.suptitle(f"kerrzbb vs kerrbb table nodes, rflag = {rflag} (grey: not evaluated)")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+# Reference sequential blue ramp (light -> dark) and its ordinal steps.
+BLUES = ["#cce3fd", "#b6d5f8", "#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced",
+         "#257de0", "#2370cd", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e"]
+COUNT_MARKS = (1e6, 1e7, 1e8)
+
+
+def plot_significance(path, rflag, eta, spin, incl, n_crit, done, band):
+    """Counts needed for Delta chi^2 = 1 over (spin, incl); darker = visible sooner."""
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap, LogNorm
+
+    cmap = LinearSegmentedColormap.from_list("blues_r", BLUES[::-1])
+    cmap.set_bad("0.85")
+    cmap.set_over(BLUES[0])
+    norm = LogNorm(1e4, 1e12)
+    fig, axes = plt.subplots(2, NG, figsize=(3.2 * NG, 7.6), sharex=True, sharey=True,
+                             constrained_layout=True)
+    im = None
+    for lflag in (0, 1):
+        for ie in range(NG):
+            ax = axes[lflag, ie]
+            z = np.where(done[rflag, lflag, ie], n_crit[rflag, lflag, ie], np.nan)
+            im = ax.imshow(z, origin="lower", aspect="auto", norm=norm, cmap=cmap,
+                           interpolation="nearest")
+            ax.text(0.03, 0.97, f"lflag={lflag}, $\\eta$={eta[ie]:g}", transform=ax.transAxes,
+                    va="top", fontsize=8, color="0.15",
+                    bbox=dict(fc="white", ec="none", alpha=0.7, pad=1.5))
+            if lflag == 1:
+                ticks = list(range(0, NS, 5)) + [NS - 1]
+                ax.set_xticks(ticks)
+                ax.set_xticklabels([f"{spin[k]:.4g}" for k in ticks], rotation=90, fontsize=6)
+                ax.set_xlabel("a (table node)")
+            if ie == 0:
+                ax.set_yticks(range(0, NTH, 2))
+                ax.set_yticklabels([f"{incl[k]:g}" for k in range(0, NTH, 2)], fontsize=7)
+                ax.set_ylabel("i (deg)")
+    cb = fig.colorbar(im, ax=axes, shrink=0.8, extend="max")
+    cb.set_label(f"counts in {band[0]:g}-{band[1]:g} $E_{{\\rm pk}}$ for "
+                 "$\\Delta\\chi^2 = 1$ (shape only, norm free)")
+    for c in COUNT_MARKS:
+        cb.ax.axhline(c, color="0.2", lw=0.8)
+    fig.text(0.5, -0.01, f"rflag = {rflag}. Darker: the difference becomes visible with fewer "
+             "counts. Grey: unsupported spin.", ha="center", fontsize=8)
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_significance_cdf(path, rflags, eta, n_crit, done, band):
+    """Fraction of table nodes whose shape difference is visible at a given count total."""
+    import matplotlib.pyplot as plt
+
+    steps = [BLUES[k] for k in (3, 5, 7, 9, 11, 12)]  # ordinal in eta
+    x = np.logspace(3, 13, 400)
+    fig, axes = plt.subplots(1, len(rflags), figsize=(5.2 * len(rflags), 3.9), sharey=True,
+                             constrained_layout=True, squeeze=False)
+    for col, r in enumerate(rflags):
+        ax = axes[0, col]
+        for ie in range(NG):
+            v = n_crit[r, :, ie][done[r, :, ie]]
+            v = v[np.isfinite(v) | np.isinf(v)]
+            if v.size == 0:
+                continue
+            frac = (v[None, :] < x[:, None]).mean(1)
+            ax.plot(x, frac, color=steps[ie], lw=2, label=f"$\\eta$ = {eta[ie]:g}")
+        for c in COUNT_MARKS:
+            ax.axvline(c, color="0.75", lw=0.8, zorder=0)
+            ax.text(c, 1.01, f"$10^{{{int(np.log10(c))}}}$", ha="center", va="bottom",
+                    fontsize=7, color="0.4", transform=ax.get_xaxis_transform())
+        ax.set_xscale("log")
+        ax.set_xlim(x[0], x[-1])
+        ax.set_ylim(0, 1)
+        ax.grid(axis="y", color="0.92", lw=0.6)
+        ax.set_xlabel(f"total counts in {band[0]:g}-{band[1]:g} $E_{{\\rm pk}}$")
+        ax.text(0.03, 0.95, f"rflag = {r}, both lflag", transform=ax.transAxes, va="top",
+                fontsize=9)
+        if col == 0:
+            ax.set_ylabel("fraction of table nodes with $\\Delta\\chi^2 > 1$")
+    axes[0, -1].legend(fontsize=8, loc="lower right", frameon=False)
     fig.savefig(path, dpi=150)
     plt.close(fig)
 
@@ -436,6 +565,11 @@ def main():
     parser.add_argument("--kerrbb-kpc", type=float, default=3.085e21,
                         help="kiloparsec in cm implied by kerrbb's table normalisation; "
                              "kerrzbb is rescaled to it for the comparison (0: no rescaling)")
+    parser.add_argument("--weight-band", type=float, nargs=2, default=[0.1, 3.0],
+                        metavar=("LO", "HI"),
+                        help="band in E / E_pk (E_pk: peak of E^2 N) for the photon-weighted "
+                             "metrics; 0.1-3 is roughly 0.5-10 keV for a soft-state stellar-mass "
+                             "black hole (0 inf: the whole E^2 N > threshold window)")
     parser.add_argument("--recompute", action="store_true")
     parser.add_argument("--plot-only", action="store_true")
     parser.add_argument("--no-node-plots", action="store_true",
@@ -479,7 +613,27 @@ def main():
 
     worst, worst_e, ratio = all_metrics(eta, spin, incl, energy, ref, results, done,
                                         args.threshold)
-    write_csv(args.out_dir / "metrics.csv", eta, spin, incl, done, worst, worst_e, ratio)
+    band = tuple(args.weight_band)
+    weighted = all_weighted(energy, ref, results, done, args.threshold, band)
+    write_csv(args.out_dir / "metrics.csv", eta, spin, incl, done, worst, worst_e, ratio,
+              weighted)
+    _, wrms, n_crit = weighted
+    for rflag in args.rflag:
+        for ie in range(NG):
+            v = n_crit[rflag, :, ie][done[rflag, :, ie]]
+            r_ = wrms[rflag, :, ie][done[rflag, :, ie]]
+            if v.size == 0:
+                continue
+            print(f"rflag={rflag} eta={eta[ie]:g}: photon-weighted rms dev in {band[0]:g}-"
+                  f"{band[1]:g} E_pk median {np.nanmedian(r_):.1e}, 95th {np.nanpercentile(r_, 95):.1e};"
+                  f" counts for Delta chi^2 = 1: median {np.nanmedian(v):.1e}, 5th percentile "
+                  f"{np.nanpercentile(v, 5):.1e}; nodes visible at 1e6/1e7/1e8 counts: "
+                  + "/".join(f"{100 * np.mean(v < c):.0f}%" for c in COUNT_MARKS))
+        if done[rflag].any():
+            plot_significance(args.out_dir / f"significance_rflag{rflag}.png", rflag, eta, spin,
+                              incl, n_crit, done, band)
+    plot_significance_cdf(args.out_dir / "significance_cdf.png", args.rflag, eta, n_crit, done,
+                          band)
     for rflag in args.rflag:
         if not done[rflag].any():
             continue
