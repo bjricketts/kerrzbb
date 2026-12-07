@@ -429,10 +429,12 @@ const Linter = struct {
     // ---- int-float-arithmetic ----------------------------------------------
 
     /// Record the numeric kind of names from their declarations: `name: T`
-    /// (parameters, typed locals and fields), `const name = <literal>;`, and
-    /// the captures of range loops (`for (0..n) |k|`). Other declarations
-    /// and captures record the name as unknown, so a name declared with
-    /// different kinds anywhere in the file is unknown.
+    /// (parameters, typed locals and fields), `const name = <literal>;` or a
+    /// constant expression of known comptime names and literals (`const
+    /// two_pi = 2.0 * std.math.pi;`), and the captures of range loops
+    /// (`for (0..n) |k|`). Other declarations and captures record the name as
+    /// unknown, so a name declared with different kinds anywhere in the file
+    /// is unknown.
     fn collectNumberKinds(l: *Linter) !void {
         for (l.tags, 0..) |tag, i| {
             switch (tag) {
@@ -442,10 +444,7 @@ const Linter = struct {
                     try l.recordKind(i, typeKind(l.text(@intCast(i + 2))));
                 },
                 .keyword_const, .keyword_var => if (i + 4 < l.tags.len and l.tags[i + 1] == .identifier and l.tags[i + 2] == .equal) {
-                    const lit = if (l.tags[i + 3] == .minus) i + 4 else i + 3;
-                    const literal = tag == .keyword_const and lit + 1 < l.tags.len and
-                        l.tags[lit] == .number_literal and l.tags[lit + 1] == .semicolon;
-                    try l.recordKind(i + 1, if (literal) l.literalKind(lit) else .unknown);
+                    try l.recordKind(i + 1, if (tag == .keyword_const) l.constantKind(i + 3) else .unknown);
                 },
                 .keyword_for => try l.recordRangeCaptures(i),
                 .r_paren => if (i + 1 < l.tags.len and l.tags[i + 1] == .pipe) {
@@ -455,6 +454,18 @@ const Linter = struct {
                 else => {},
             }
         }
+    }
+
+    /// The kind of the initializer starting at token s of a `const`, if it
+    /// is a comptime integer or float expression ending the declaration.
+    fn constantKind(l: *const Linter, s: usize) NumKind {
+        const start = if (s < l.tags.len and l.tags[s] == .minus) s + 1 else s;
+        const sum = l.sumStartingAt(start);
+        if (sum.end + 1 >= l.tags.len or l.tags[sum.end + 1] != .semicolon) return .unknown;
+        return switch (sum.kind) {
+            .comptime_int, .comptime_float => sum.kind,
+            .unknown, .runtime_int, .runtime_float => .unknown,
+        };
     }
 
     /// Payload captures (`if (x) |v|`, `while (it.next()) |v|`) from token
@@ -564,10 +575,33 @@ const Linter = struct {
             .identifier => if (e > 0 and l.tags[e - 1] == .period) l.chainKind(e) else l.nameKind(e),
             .r_paren => blk: {
                 const open = l.matchingOpenParen(e);
-                break :blk if (open > 0 and l.tags[open - 1] == .builtin) l.builtinKind(open - 1) else .unknown;
+                if (open == 0) break :blk .unknown;
+                break :blk switch (l.tags[open - 1]) {
+                    .builtin => l.builtinKind(open - 1),
+                    .identifier, .r_paren, .r_bracket => .unknown,
+                    else => l.groupKind(open, e),
+                };
             },
             else => .unknown,
         };
+    }
+
+    /// The kind of the parenthesised expression from `open` to `close`,
+    /// when it is a sum of products.
+    fn groupKind(l: *const Linter, open: usize, close: usize) NumKind {
+        const sum = l.sumStartingAt(open + 1);
+        return if (sum.end + 1 == close) sum.kind else .unknown;
+    }
+
+    /// The kind and last token of the sum of products that starts at `s`.
+    fn sumStartingAt(l: *const Linter, s: usize) struct { kind: NumKind, end: usize } {
+        var p = l.productStartingAt(s);
+        var kind = p.kind;
+        while (p.end + 2 < l.tags.len and (l.tags[p.end + 1] == .plus or l.tags[p.end + 1] == .minus)) {
+            p = l.productStartingAt(p.end + 2);
+            kind = combine(kind, p.kind);
+        }
+        return .{ .kind = kind, .end = p.end };
     }
 
     /// The kind of the operand that starts at token `s`.
@@ -580,6 +614,16 @@ const Linter = struct {
                 const close = l.matchingParen(s + 1);
                 if (close + 1 < l.tags.len and (l.tags[close + 1] == .period or l.tags[close + 1] == .l_bracket)) return .unknown;
                 return l.builtinKind(s);
+            },
+            .l_paren => {
+                const close = l.matchingParen(s);
+                if (close + 1 < l.tags.len) {
+                    switch (l.tags[close + 1]) {
+                        .l_paren, .l_bracket, .period_asterisk, .period => return .unknown,
+                        else => {},
+                    }
+                }
+                return l.groupKind(s, close);
             },
             .identifier => {
                 var k = s;
@@ -762,7 +806,9 @@ const Linter = struct {
 
     /// `const x = try a.alloc(...);` must be followed by a `defer` or
     /// `errdefer` that names x before the next `try`, the end of the block,
-    /// or a `return`.
+    /// or a `return`. Only a `try` and an allocation outside any brackets of
+    /// the initializer count, so a container whose methods allocate is not
+    /// such a declaration.
     fn checkAllocCleanup(l: *Linter, i: usize) !void {
         if (i + 2 >= l.tags.len or l.tags[i + 1] != .identifier) return;
         const name = l.text(@intCast(i + 1));
@@ -776,8 +822,8 @@ const Linter = struct {
                 .l_paren, .l_brace, .l_bracket => depth += 1,
                 .r_paren, .r_brace, .r_bracket => depth -= 1,
                 .semicolon => if (depth == 0) break,
-                .keyword_try => has_try = true,
-                .period => if (end + 2 < l.tags.len and l.tags[end + 1] == .identifier and l.tags[end + 2] == .l_paren) {
+                .keyword_try => has_try = has_try or depth == 0,
+                .period => if (depth == 0 and end + 2 < l.tags.len and l.tags[end + 1] == .identifier and l.tags[end + 2] == .l_paren) {
                     for (alloc_methods) |m| {
                         if (std.mem.eql(u8, l.text(@intCast(end + 1)), m)) allocates = true;
                     }
@@ -1335,6 +1381,20 @@ test "integers and floats in one operation" {
     , &.{ .int_float_arithmetic, .int_float_arithmetic, .int_float_arithmetic, .int_float_arithmetic, .int_float_arithmetic });
 }
 
+test "constant expressions and parentheses carry their kinds" {
+    try expectRules(
+        \\const two_pi = 2.0 * std.math.pi;
+        \\const factor = 2;
+        \\fn f(x: f64, n: usize) f64 {
+        \\    const m = 16;
+        \\    const a = two_pi * 3 / (factor * m);
+        \\    const b = (x + 1.0) * (n - 1);
+        \\    const c = two_pi * 3 / @as(f64, factor * m) + (x + 2) / (factor + m);
+        \\    return a + b + c;
+        \\}
+    , &.{ .int_float_arithmetic, .int_float_arithmetic });
+}
+
 test "conversions, comptime products and unknown operands pass" {
     try expectRules(
         \\fn f(s: []const f64, n: usize, x: f64, p: *const f64) f64 {
@@ -1361,6 +1421,13 @@ test "allocations need cleanup before the next try" {
         \\    const last = try a.dupe(u8, "x");
         \\    return .{ owned, leaky, last };
         \\}
+        \\const Table = struct {
+        \\    tab: []f64,
+        \\    fn init(a: Allocator) !Table {
+        \\        const tab = try a.alloc(f64, 4);
+        \\        return .{ .tab = tab };
+        \\    }
+        \\};
     , &.{.alloc_cleanup});
 }
 

@@ -10,6 +10,7 @@ antiderivative of W.
 
 RingBatch processes many rings as arrays and assumes two extrema per ring;
 Ring is the general (slower) version used when that assumption fails.
+src/rings.zig is the compiled version (validation/ring_kernel.zig times it).
 """
 import numpy as np
 from numpy.polynomial.legendre import leggauss
@@ -317,7 +318,9 @@ def kink_radii(src, levels, n_scan=200, iters=50):
 
 def kernel_panels(src, levels, n):
     """int G_l(r) dr for each level l, with [r_in, r_out] split at that
-    level's kink radii and r = a + (b - a)(1 - cos pi t)/2 on each panel."""
+    level's kink radii and, on each panel [a, b],
+    log r = log a + (log b - log a)(1 - cos pi t)/2: the panels span decades
+    in r, and the cosine map makes a square-root kink at either end smooth."""
     kinks = kink_radii(src, levels)
     x, w = leggauss(n)
     t = 0.5 * (x + 1)
@@ -328,8 +331,10 @@ def kernel_panels(src, levels, n):
     for j, lv in enumerate(levels):
         brk = [src.r_in] + kinks[j] + [src.r_out]
         for a, b in zip(brk[:-1], brk[1:]):
-            radii.append(a + (b - a) * u)
-            wts.append(wt * (b - a) * du)
+            la, lb = np.log(a), np.log(b)
+            r = np.exp(la + (lb - la) * u)
+            radii.append(r)
+            wts.append(wt * (lb - la) * du * r)
             lev.append(np.full(n, lv))
             idx.append(np.full(n, j))
     radii, wts = np.concatenate(radii), np.concatenate(wts)

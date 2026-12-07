@@ -5,6 +5,7 @@
 //! converged reference.
 //!
 //!     zig build ring-benchmark -Doptimize=ReleaseFast -- OUT_DIR [a [incl_deg ...]]
+//!     zig build ring-kernel -Doptimize=ReleaseFast -- OUT_DIR
 //!     python validation/ring_benchmark.py OUT_DIR
 //!
 //! Defaults: a = 0.9, incl = 30 60 80 degrees. Give OUT_DIR as an absolute
@@ -17,7 +18,8 @@
 //! - fixed polar pixel grid (`image.tracePixels`), binned likewise;
 //! - rings of constant radius (`image.traceRing`) at Gauss-Legendre radii in
 //!   log r, which stage 2 integrates with exact binning per ring;
-//! - rings at Chebyshev radii in log r, which stage 2 interpolates in r and
+//! - rings at Chebyshev radii in log r, which validation/ring_kernel.zig
+//!   (and stage 2, in numpy, with --numpy-rings) interpolates in r and
 //!   integrates with panels split at each bin edge's kink radii.
 //!
 //! Also timed: single forward rays (values only and with two derivative
@@ -312,5 +314,5 @@ pub fn main() !void {
     for (incls.items) |incl| try runCase(allocator, dir, &man, a, incl);
     try w.writeAll("\n]}\n");
     try w.flush();
-    std.debug.print("\nwrote {s}/manifest.json; next: python validation/ring_benchmark.py {s}\n", .{ out_dir, out_dir });
+    std.debug.print("\nwrote {s}/manifest.json; next: zig build ring-kernel -Doptimize=ReleaseFast -- {s}\n", .{ out_dir, out_dir });
 }

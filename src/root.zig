@@ -27,6 +27,8 @@
 //! - plunge: the flux and colour correction inside the ISCO.
 //! - quadrature, parallel: Gauss-Legendre rules and a thread pool.
 //! - image: the disc image as weighted samples on the observer's sky.
+//! - rings: Fourier-ring line kernels, exact energy binning of a line on rings
+//!   of constant radius (used by the ring benchmark; not yet by the pipeline).
 //! - returning: the returning-radiation operator and the self-consistent
 //!   flux it implies.
 //! - spectrum: the spectrum from the image samples, and the cache.
@@ -65,6 +67,7 @@ pub const disc = @import("disc.zig");
 pub const quadrature = @import("quadrature.zig");
 pub const parallel = @import("parallel.zig");
 pub const image = @import("image.zig");
+pub const rings = @import("rings.zig");
 pub const spectrum = @import("spectrum.zig");
 pub const returning = @import("returning.zig");
 pub const plunge = @import("plunge.zig");

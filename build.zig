@@ -143,4 +143,23 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_ring_bench.addArgs(args);
     const ring_bench_step = b.step("ring-benchmark", "Time the disc-integration schemes with real rays (see validation/ring_benchmark.py)");
     ring_bench_step.dependOn(&run_ring_bench.step);
+
+    // Line kernels from the ring benchmark's rings; src/rings.zig alone, no kerrz.
+    const ring_kernel = b.addExecutable(.{
+        .name = "ring-kernel",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("validation/ring_kernel.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "rings", .module = b.createModule(.{
+                .root_source_file = b.path("src/rings.zig"),
+                .target = target,
+                .optimize = optimize,
+            }) }},
+        }),
+    });
+    const run_ring_kernel = b.addRunArtifact(ring_kernel);
+    if (b.args) |args| run_ring_kernel.addArgs(args);
+    const ring_kernel_step = b.step("ring-kernel", "Time the Fourier-ring line kernel on the ring benchmark's rings (see validation/ring_kernel.zig)");
+    ring_kernel_step.dependOn(&run_ring_kernel.step);
 }

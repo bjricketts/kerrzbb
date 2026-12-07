@@ -2,17 +2,22 @@
 """Benchmark of the disc-integration schemes for a line profile, stage 2.
 
     zig build ring-benchmark -Doptimize=ReleaseFast -- "$PWD/ring_benchmark_out"
+    zig build ring-kernel -Doptimize=ReleaseFast -- "$PWD/ring_benchmark_out"
     python validation/ring_benchmark.py ring_benchmark_out
 
 Stage 1 (validation/ring_benchmark.zig) traced every scheme with kerrz and
-timed it. This stage bins each scheme's samples into the same line profile
-(emissivity r^-q, isotropic, log-spaced bins in g), times that
-post-processing (numpy, one thread), and measures the L1 error against a
-reference built from 48 Chebyshev rings of 256 samples with 48-node panels.
+timed it, and validation/ring_kernel.zig computed and timed the line kernels
+of the rings in compiled code (src/rings.zig). This stage bins the image
+samples into the same line profile (emissivity r^-q,
+isotropic, log-spaced bins in g), times that post-processing (numpy, one
+thread), and measures the L1 error of every scheme against a reference built
+from 48 Chebyshev rings of 256 samples with 48-node panels.
 
 Writes OUT_DIR/results.csv and OUT_DIR/ring_benchmark.png, and prints a table.
-Ray-tracing times are compiled Zig; post-processing times are numpy and so
-are upper bounds on what compiled code would take.
+Ray-tracing times and the ring kernels are compiled Zig; the histograms of
+image samples are numpy. With --numpy-rings the ring kernels are also
+computed in numpy (slow), and the numpy reference is checked against the
+Zig one.
 """
 
 import argparse
@@ -65,13 +70,38 @@ def ring_arrays(out_dir, e, q):
     return radii, radii_rows[nr:], g, W
 
 
-def evaluate(out_dir, entries, incl, q, n_bins, panel_ns):
+def load_kernels(out_dir, q, n_bins):
+    """Entries of kernel_manifest.json from validation/ring_kernel.zig, or []."""
+    path = out_dir / "kernel_manifest.json"
+    if not path.exists():
+        return []
+    km = json.loads(path.read_text())
+    if km["q"] != q or km["bins"] != n_bins:
+        sys.exit(f"{path} has q = {km['q']}, bins = {km['bins']}; rerun "
+                 f"zig build ring-kernel -- OUT_DIR --q {q:g} --bins {n_bins}")
+    return km["entries"]
+
+
+def evaluate(out_dir, entries, kernels, incl, q, n_bins, panel_ns, numpy_rings):
     es = [e for e in entries if e.get("incl") == incl]
+    ks = [k for k in kernels if k["incl"] == incl]
     ref_e = next(e for e in es if e["kind"] == "ring_ref")
     radii, _, g_ref, W_ref = ring_arrays(out_dir, ref_e, q)
     lo, hi = g_ref.min(), g_ref.max()
     edges = np.geomspace(0.98 * lo, 1.02 * hi, n_bins + 1)
-    ref = np.diff(fr.kernel_panels(fr.ChebRings(radii, g_ref, W_ref), edges, 48))
+    ref_k = next((k for k in ks if k["kind"] == "ring_ref"), None)
+    if ref_k is not None:
+        edges_zig = np.fromfile(out_dir / next(k for k in ks if k["kind"] == "edges")["file"], dtype="<f8")
+        if not np.allclose(edges_zig, edges, rtol=1e-13, atol=0):
+            sys.exit("bin edges of validation/ring_kernel.zig differ from this script's")
+        ref = np.diff(np.fromfile(out_dir / ref_k["file"], dtype="<f8"))
+    if ref_k is None or numpy_rings:
+        ref_np = np.diff(fr.kernel_panels(fr.ChebRings(radii, g_ref, W_ref), edges, 48))
+        if ref_k is not None:
+            print(f"i = {incl:g}: numpy and Zig references differ by "
+                  f"{np.abs(ref_np - ref).sum() / ref.sum():.1e} (L1)")
+        else:
+            ref = ref_np
     tot = ref.sum()
 
     def err(K):
@@ -94,16 +124,32 @@ def evaluate(out_dir, entries, incl, q, n_bins, panel_ns):
             add(name, f"{e['n_theta']}x{e['n_rho']}", e["samples"], e.get("rays", e["samples"]),
                 e["trace_s"], post, K)
         elif kind == "ring_gauss":
+            setting = f"{e['n_radii']} radii, M={e['m']}"
+            for k in ks:
+                if k["kind"] == "ring_gauss" and (k["n_radii"], k["m"]) == (e["n_radii"], e["m"]):
+                    G = np.fromfile(out_dir / k["file"], dtype="<f8")
+                    add("rings, Gauss in log r", setting, e["samples"], e["samples"], e["trace_s"],
+                        k["post_s"], np.diff(G))
+            if ks and not numpy_rings:
+                continue
             radii_g, wr, g, W = ring_arrays(out_dir, e, q)
             post, G = best_of(lambda: wr @ fr.cumulative(g, W, edges))
-            add("rings, Gauss in log r", f"{e['n_radii']} radii, M={e['m']}", e["samples"],
+            add("rings, Gauss in log r (numpy)", setting, e["samples"],
                 e["samples"], e["trace_s"], post, np.diff(G))
         elif kind == "ring_cheb":
+            setting = f"Nc={e['n_radii']}, M={e['m']}"
+            for k in ks:
+                if k["kind"] == "ring_cheb" and (k["n_radii"], k["m"]) == (e["n_radii"], e["m"]):
+                    G = np.fromfile(out_dir / k["file"], dtype="<f8")
+                    add("rings, Chebyshev + split panels", f"{setting}, n={k['panel_n']}",
+                        e["samples"], e["samples"], e["trace_s"], k["post_s"], np.diff(G))
+            if ks and not numpy_rings:
+                continue
             radii_c, _, g, W = ring_arrays(out_dir, e, q)
             src = fr.ChebRings(radii_c, g, W)
             for n in panel_ns:
                 post, G = best_of(lambda: fr.kernel_panels(src, edges, n), reps=2)
-                add("rings, Chebyshev + split panels", f"Nc={e['n_radii']}, M={e['m']}, n={n}",
+                add("rings, Chebyshev + split panels (numpy)", f"{setting}, n={n}",
                     e["samples"], e["samples"], e["trace_s"], post, np.diff(G))
     prim = next((e for e in es if e["kind"] == "primitives"), None)
     d2 = next((e for e in es if e["kind"] == "image_d2"), None)
@@ -118,9 +164,9 @@ def print_table(rows, prim, d2):
               f"one ring sample (contour + ray) {prim['ring_sample_s']*1e6:.3f} us")
     if d2:
         print(f"boundary-fitted 128x96 with d/da, d/di: {d2['trace_s']*1e3:.2f} ms")
-    print(f"{'scheme':34s} {'setting':24s} {'rays':>9s} {'trace ms':>10s} {'post ms':>10s} {'total ms':>10s} {'L1 error':>9s}")
+    print(f"{'scheme':42s} {'setting':24s} {'rays':>9s} {'trace ms':>10s} {'post ms':>10s} {'total ms':>10s} {'L1 error':>9s}")
     for r in sorted(rows, key=lambda r: (r["scheme"], r["total_ms"])):
-        print(f"{r['scheme']:34s} {r['setting']:24s} {r['rays']:9d} {r['trace_ms']:10.2f} "
+        print(f"{r['scheme']:42s} {r['setting']:24s} {r['rays']:9d} {r['trace_ms']:10.2f} "
               f"{r['post_ms']:10.2f} {r['total_ms']:10.2f} {r['l1_error']:9.1e}")
 
 
@@ -133,7 +179,9 @@ def plot(all_rows, path):
         "pixel grid + histogram": ("#f47230", "s"),
         "boundary-fitted + histogram": ("#257de0", "o"),
         "rings, Gauss in log r": ("#f2a600", "D"),
+        "rings, Gauss in log r (numpy)": ("#b0b4b8", "d"),
         "rings, Chebyshev + split panels": ("#00b894", "^"),
+        "rings, Chebyshev + split panels (numpy)": ("#7a8288", "v"),
     }
     incls = sorted({r["incl"] for r in all_rows})
     fig, axes = plt.subplots(2, len(incls), figsize=(3.4 * len(incls), 6.2), squeeze=False)
@@ -162,16 +210,23 @@ def main():
     ap.add_argument("out_dir", type=Path)
     ap.add_argument("--q", type=float, default=3.0, help="emissivity index (n ~ r^-q)")
     ap.add_argument("--bins", type=int, default=120, help="number of log bins in g")
-    ap.add_argument("--panel-n", type=int, nargs="+", default=[16, 24, 32], help="Gauss nodes per radial panel")
+    ap.add_argument("--panel-n", type=int, nargs="+", default=[16, 24, 32],
+                    help="Gauss nodes per radial panel for --numpy-rings")
+    ap.add_argument("--numpy-rings", action="store_true",
+                    help="also compute the ring kernels and the reference in numpy")
     args = ap.parse_args()
 
     manifest = json.loads((args.out_dir / "manifest.json").read_text())
     entries = manifest["entries"]
+    kernels = load_kernels(args.out_dir, args.q, args.bins)
+    if not kernels:
+        print("no kernel_manifest.json (zig build ring-kernel): ring kernels in numpy")
     print(f"a = {manifest['a']}, disc from the ISCO to r = {manifest['r_line_out']}, "
           f"emissivity r^-{args.q:g}, {args.bins} log bins in g")
     all_rows = []
     for incl in sorted({e["incl"] for e in entries}):
-        rows, prim, d2 = evaluate(args.out_dir, entries, incl, args.q, args.bins, args.panel_n)
+        rows, prim, d2 = evaluate(args.out_dir, entries, kernels, incl, args.q, args.bins, args.panel_n,
+                                  args.numpy_rings)
         print_table(rows, prim, d2)
         all_rows += rows
     with open(args.out_dir / "results.csv", "w", newline="") as f:
