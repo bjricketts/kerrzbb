@@ -1,8 +1,9 @@
 """Fourier-ring line kernels: exact energy binning of a line on rings of
 constant disc radius (see the Fourier-ring write-up).
 
-A ring is sampled at M equispaced values of a periodic coordinate (here the
-image angle theta_j = 2 pi j / M). From the samples of the redshift g and the
+A ring is sampled at M equispaced values of a periodic coordinate (in
+kerrzbb, s_j = 2 pi j / M with image angle tan(theta) = sqrt(cos i) tan(s); see
+image.traceRing). From the samples of the redshift g and the
 weight W (emissivity x g^3 x |Jacobian|) we form trigonometric interpolants,
 find the extrema of g, and integrate W exactly over the sublevel set
 {g < l} for each bin edge l, using the crossings of g = l and the termwise

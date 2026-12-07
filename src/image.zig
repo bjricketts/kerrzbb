@@ -555,13 +555,24 @@ pub const RingSample = struct {
     r: f64,
     g: f64,
     cos_em: f64,
-    /// Image-angle Jacobian |d alpha d beta / (dr d theta)| = rho / (dr/drho).
+    /// Jacobian |d alpha d beta / (dr ds)| = (rho / (dr/drho)) dtheta/ds in
+    /// the ring's sampling coordinate s (see `traceRing`).
     jac: f64,
 };
 
-/// Samples of the ring r = r_target at the image angles
-/// theta_j = 2 pi j / out.len, j = 0, ..., out.len - 1, each from one traced
-/// ray at the contour radius. Values only.
+/// Samples of the ring r = r_target at s_j = 2 pi j / out.len, j = 0, ...,
+/// out.len - 1, of the coordinate s with image angle tan(theta) =
+/// kappa tan(s), kappa = `ringStretch(incl)`: each from one traced ray at the
+/// contour radius. Values only.
+///
+/// Why s: the image of a ring is close to an ellipse with axis ratio cos i,
+/// whose radius is analytic in theta only within artanh(cos i) of the real
+/// axis (at the ends of the long axis, theta = 0 and pi), and equally spaced
+/// samples converge like exp(-artanh(cos i) M / 2). The map to s moves those
+/// singularities out and adds its own at s = pi/2 +- i artanh(kappa);
+/// kappa = sqrt(cos i) puts both at artanh(sqrt(cos i)), which at i = 80 deg
+/// is 2.5 times further out (samples concentrate towards the ends of the
+/// long axis). The line kernels integrate in s, so `jac` includes dtheta/ds.
 ///
 /// The contour radius of each sample starts Newton's method from a
 /// prediction made from the samples before it (`predictContour`), which
@@ -576,24 +587,45 @@ pub fn traceRing(a: f64, incl: f64, r_target: f64, out: []RingSample, distance: 
 fn traceRingCounted(a: f64, incl: f64, r_target: f64, out: []RingSample, distance: f64) Error!usize {
     try checkParameters(a, incl);
     const s = Setup(D1).init(.promote(a), .promote(incl), distance);
+    const kappa = ringStretch(incl);
     var fallbacks: usize = 0;
     for (out, 0..) |*o, j| {
-        const theta = ringAngle(j, out.len);
-        const guess = predictContour(out[0..j], out.len, incl, r_target);
+        const theta = ringAngle(j, out.len, kappa);
+        const guess = predictContour(out[0..j], out.len, kappa, incl, r_target);
         const newton = if (guess) |x0| ringNewton(s, theta, r_target, x0) else null;
         if (newton) |smp| {
             o.* = smp;
-            continue;
+        } else {
+            if (j > 0) fallbacks += 1;
+            const rho = try contourValue(a, incl, distance, theta, r_target);
+            o.* = ringSampleAt(s, theta, rho) orelse return Error.ContourNotConverged;
         }
-        if (j > 0) fallbacks += 1;
-        const rho = try contourValue(a, incl, distance, theta, r_target);
-        o.* = ringSampleAt(s, theta, rho) orelse return Error.ContourNotConverged;
+        o.jac *= ringStretchDerivative(j, out.len, kappa);
     }
     return fallbacks;
 }
 
-fn ringAngle(j: usize, n: usize) f64 {
+/// The stretch kappa = sqrt(cos i) of the ring coordinate (see `traceRing`).
+pub fn ringStretch(incl: f64) f64 {
+    return @sqrt(@cos(incl));
+}
+
+/// s_j = 2 pi j / n.
+fn ringParameter(j: usize, n: usize) f64 {
     return 2.0 * std.math.pi * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(n));
+}
+
+/// The image angle theta_j with tan(theta_j) = kappa tan(s_j), on the branch
+/// that follows s_j.
+fn ringAngle(j: usize, n: usize, kappa: f64) f64 {
+    const s = ringParameter(j, n);
+    return std.math.atan2(kappa * @sin(s), @cos(s));
+}
+
+/// dtheta/ds = kappa / (cos^2 s + kappa^2 sin^2 s) at s_j.
+fn ringStretchDerivative(j: usize, n: usize, kappa: f64) f64 {
+    const s = ringParameter(j, n);
+    return kappa / (@cos(s) * @cos(s) + kappa * kappa * @sin(s) * @sin(s));
 }
 
 /// Flat-space image radius of the ring r at image angle theta:
@@ -604,25 +636,30 @@ fn flatContour(incl: f64, theta: f64, r: f64) f64 {
 }
 
 /// The contour radius of the next sample of a ring of `n`, from the samples
-/// `prev` before it: the ratio q = rho / flatContour is smooth in theta, so
-/// it is extrapolated from the last three ratios (quadratic), two (linear)
-/// or one (constant). Null for the first sample.
-fn predictContour(prev: []const RingSample, n: usize, incl: f64, r: f64) ?f64 {
+/// `prev` before it: the ratio q = rho / flatContour is smooth in s, so it is
+/// extrapolated from the last three ratios (quadratic), two (linear) or one
+/// (constant). Null for the first sample.
+fn predictContour(prev: []const RingSample, n: usize, kappa: f64, incl: f64, r: f64) ?f64 {
     const j = prev.len;
     if (j == 0) return null;
     const Q = struct {
-        fn q(p: []const RingSample, k: usize, len: usize, i: f64, rr: f64) f64 {
-            return p[k].rho / flatContour(i, ringAngle(k, len), rr);
+        n: usize,
+        kappa: f64,
+        incl: f64,
+        r: f64,
+        fn at(c: @This(), p: []const RingSample, k: usize) f64 {
+            return p[k].rho / flatContour(c.incl, ringAngle(k, c.n, c.kappa), c.r);
         }
     };
-    const q1 = Q.q(prev, j - 1, n, incl, r);
+    const c: Q = .{ .n = n, .kappa = kappa, .incl = incl, .r = r };
+    const q1 = c.at(prev, j - 1);
     const q_next = if (j == 1)
         q1
     else if (j == 2)
-        2 * q1 - Q.q(prev, 0, n, incl, r)
+        2 * q1 - c.at(prev, 0)
     else
-        3 * q1 - 3 * Q.q(prev, j - 2, n, incl, r) + Q.q(prev, j - 3, n, incl, r);
-    return q_next * flatContour(incl, ringAngle(j, n), r);
+        3 * q1 - 3 * c.at(prev, j - 2) + c.at(prev, j - 3);
+    return q_next * flatContour(incl, ringAngle(j, n, kappa), r);
 }
 
 /// The ring sample at contour radius rho, or null if its ray is captured.
@@ -828,13 +865,32 @@ test "predicted ring contours agree with the bracketed solve and rarely fall bac
                 const fallbacks = try traceRingCounted(a, incl, r, ring[0..m], 1e12);
                 try testing.expect(fallbacks <= m / 4);
                 for (ring[0..m], 0..) |smp, j| {
-                    const rho = try contourValue(a, incl, 1e12, ringAngle(j, m), r);
+                    const rho = try contourValue(a, incl, 1e12, ringAngle(j, m, ringStretch(incl)), r);
                     // Both stop within kerrz's noise in the crossing radius.
                     try testing.expectApproxEqRel(rho, smp.rho, 1e-6);
                     try testing.expectApproxEqRel(r, smp.r, 1e-6);
                 }
             }
         }
+    }
+}
+
+test "stretched rings converge in the samples per ring at high inclination" {
+    // The image area per unit radius, sum jac ds, at M = 32 against 128. In
+    // image angle the error would be about exp(-artanh(cos i) M) = 4e-3; in
+    // the stretched coordinate about exp(-artanh(sqrt(cos i)) M) = 8e-7.
+    const a = 0.9;
+    const incl = deg(80);
+    var fine: [128]RingSample = @splat(.{ .rho = 0, .r = 0, .g = 0, .cos_em = 0, .jac = 0 });
+    var coarse: [32]RingSample = @splat(.{ .rho = 0, .r = 0, .g = 0, .cos_em = 0, .jac = 0 });
+    for ([_]f64{ 8, 20, 100 }) |r| {
+        try traceRing(a, incl, r, &fine, 1e12);
+        try traceRing(a, incl, r, &coarse, 1e12);
+        var sum_fine: f64 = 0;
+        for (fine) |smp| sum_fine += smp.jac;
+        var sum_coarse: f64 = 0;
+        for (coarse) |smp| sum_coarse += smp.jac;
+        try testing.expectApproxEqRel(sum_fine / 128, sum_coarse / 32, 1e-4);
     }
 }
 
