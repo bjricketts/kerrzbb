@@ -42,6 +42,7 @@ const kerrz = @import("kerrz");
 const disc = @import("disc.zig");
 const plunge = @import("plunge.zig");
 const quadrature = @import("quadrature.zig");
+const parallel = @import("parallel.zig");
 /// Gas frames and photon energies measured in them.
 pub const frames = @import("returning/frames.zig");
 const kernel_mod = @import("returning/kernel.zig");
@@ -60,6 +61,10 @@ pub const Options = struct {
     r_max: f64 = 1e4,
     /// Threads for building the kernel (0: one per CPU).
     n_threads: usize = 1,
+    /// A thread pool to run the kernel on instead of starting `n_threads` threads
+    /// (see `parallel.Pool`); set by `kerrzbb.Model`. Results do not depend
+    /// on it.
+    pool: ?*parallel.Pool = null,
     /// The disc continues inside the ISCO (plunging region); r_in must be
     /// the ISCO.
     plunging: bool = false,

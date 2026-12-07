@@ -15,6 +15,7 @@
 const std = @import("std");
 const kerrz = @import("kerrz");
 const spectrum = @import("spectrum.zig");
+const parallel = @import("parallel.zig");
 const image = @import("image.zig");
 
 pub const Options = spectrum.Options;
@@ -149,20 +150,27 @@ fn evaluateCached(
 /// fcol, eta, norm or the plunging-region parameters reuse them. Not
 /// thread-safe: use one instance per thread (each call can itself use
 /// `options.n_threads` threads).
+///
+/// With more than one thread, the model keeps a thread pool for the ray
+/// tracing, the returning-radiation kernel and the energy sums, made on the
+/// first call and reused, so calls do not start threads; it is remade if
+/// `options.n_threads` changes. Results are the same as without it.
 pub const Model = struct {
     allocator: std.mem.Allocator,
     options: Options,
     cache: spectrum.Cache,
+    pool: ?*parallel.Pool = null,
 
     pub fn init(allocator: std.mem.Allocator, options: Options) Model {
         return .{ .allocator = allocator, .options = options, .cache = .init(allocator) };
     }
 
     pub fn deinit(self: *Model) void {
+        if (self.pool) |p| p.destroy(self.allocator);
         self.cache.deinit();
     }
 
-    /// As `evaluate`, with this model's options and cache.
+    /// As `evaluate`, with this model's options, cache and thread pool.
     pub fn evaluate(
         self: *Model,
         params: Params,
@@ -171,7 +179,24 @@ pub const Model = struct {
         flux: []f64,
         jacobian: ?[]f64,
     ) Error!void {
-        return evaluateCached(self.allocator, params, free, edges, flux, jacobian, self.options, &self.cache);
+        var opts = self.options;
+        opts.pool = self.threadPool();
+        return evaluateCached(self.allocator, params, free, edges, flux, jacobian, opts, &self.cache);
+    }
+
+    /// The pool for `options.n_threads`, made or remade as needed; null for
+    /// one thread, or if the threads cannot be started (the loops then start
+    /// their own, as without a pool).
+    fn threadPool(self: *Model) ?*parallel.Pool {
+        const want = parallel.resolve(self.options.n_threads);
+        if (self.pool) |p| {
+            if (p.size() == want) return p;
+            p.destroy(self.allocator);
+            self.pool = null;
+        }
+        if (want <= 1) return null;
+        self.pool = parallel.Pool.create(self.allocator, want) catch null;
+        return self.pool;
     }
 };
 
@@ -422,12 +447,28 @@ test "cached model reuses the ray tracing and gives identical results" {
     }
     try testing.expectEqual(@as(usize, 2), model.cache.geometry_hits);
     try testing.expectEqual(@as(usize, 2), model.cache.kernel_hits);
+    // One pool of three workers, kept across the calls above.
+    const pool = model.pool.?;
+    try testing.expectEqual(@as(usize, 3), pool.size());
     // A value-only call uses the plain-number cache entries.
     try model.evaluate(p, .initEmpty(), &test_edges, &flux, null);
     try testing.expectApproxEqRel(ref[0], flux[0], 1e-12);
     p.a = 0.7;
     try model.evaluate(p, free, &test_edges, &flux, &jac);
     try testing.expectEqual(@as(usize, 2), model.cache.geometry_hits);
+    try testing.expectEqual(pool, model.pool.?);
+    // A new thread count remakes the pool; one thread needs none.
+    model.options.n_threads = 2;
+    try model.evaluate(p, free, &test_edges, &flux, &jac);
+    try testing.expectEqual(@as(usize, 2), model.pool.?.size());
+    var serial = opts;
+    serial.n_threads = 1;
+    try evaluate(testing.allocator, p, free, &test_edges, &ref, &ref_jac, serial);
+    try testing.expectEqualSlices(f64, &ref, &flux);
+    try testing.expectEqualSlices(f64, &ref_jac, &jac);
+    model.options.n_threads = 1;
+    try model.evaluate(p, free, &test_edges, &flux, &jac);
+    try testing.expect(model.pool == null);
 }
 
 test "input validation" {

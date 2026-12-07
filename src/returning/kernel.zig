@@ -513,7 +513,7 @@ pub fn buildKernel(
     const dchi = std.math.pi / @as(f64, @floatFromInt(opts.n_chi));
 
     const Ctx = KernelRows(T);
-    try parallel.forRange(Error, opts.n_threads, total, Ctx{
+    try parallel.forRangeOn(Error, opts.pool, opts.n_threads, total, Ctx{
         .nodes = nodes,
         .inner_nodes = inner_nodes,
         .k_in = k_in,

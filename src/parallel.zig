@@ -12,6 +12,21 @@ pub fn resolve(requested: usize) usize {
     return @max(1, @min(n, max_threads));
 }
 
+/// `forRange` on `pool` if there is one, which then takes the place of
+/// `n_threads` (a pool's size is `resolve` of its thread count, so a pool
+/// made for `n_threads` splits the range into the same chunks).
+pub fn forRangeOn(
+    comptime E: type,
+    pool: ?*Pool,
+    n_threads: usize,
+    count: usize,
+    ctx: anytype,
+    comptime func: fn (@TypeOf(ctx), usize, usize) E!void,
+) E!void {
+    if (pool) |p| return p.forRange(E, count, ctx, func);
+    return forRange(E, n_threads, count, ctx, func);
+}
+
 /// Call `func(ctx, start, end)` on contiguous chunks of [0, count), on up to
 /// `n_threads` threads (0 means one per CPU). The chunks must write disjoint
 /// data. Returns the first error from any chunk. If a thread cannot be
@@ -151,6 +166,34 @@ pub const Pool = struct {
         self.mutex.unlock();
     }
 
+    /// As the free function `forRange` with `size()` threads, on this
+    /// pool: the same contiguous chunks, chunk k on worker k, and the first
+    /// error in chunk order.
+    pub fn forRange(
+        self: *Pool,
+        comptime E: type,
+        count: usize,
+        ctx: anytype,
+        comptime func: fn (@TypeOf(ctx), usize, usize) E!void,
+    ) E!void {
+        const n = @min(self.size(), count);
+        if (n <= 1) return func(ctx, 0, count);
+        var results: [max_threads](E!void) = @splat({});
+        const Chunks = struct {
+            ctx: @TypeOf(ctx),
+            count: usize,
+            n: usize,
+            results: *[max_threads](E!void),
+
+            fn run(c: @This(), k: usize) void {
+                if (k >= c.n) return;
+                c.results[k] = func(c.ctx, c.count * k / c.n, c.count * (k + 1) / c.n);
+            }
+        };
+        self.run(Chunks{ .ctx = ctx, .count = count, .n = n, .results = &results }, Chunks.run);
+        for (results[0..n]) |r| try r;
+    }
+
     fn worker(self: *Pool, k: usize) void {
         var seen: u64 = 0;
         self.mutex.lock();
@@ -268,4 +311,36 @@ test "a pool of one runs on the caller" {
     var out: usize = 0;
     pool.run(Ctx{ .out = &out }, Ctx.f);
     try std.testing.expectEqual(@as(usize, 1), out);
+}
+
+test "forRange on a pool splits like forRange and propagates errors" {
+    const Ctx = struct {
+        owner: []std.atomic.Value(u64),
+        fail_at: usize,
+        fn f(self: @This(), start: usize, end: usize) error{Boom}!void {
+            for (start..end) |i| {
+                if (i == self.fail_at) return error.Boom;
+                // Record the chunk each index fell in.
+                _ = self.owner[i].fetchAdd(start + 1, .monotonic);
+            }
+        }
+    };
+    const none = std.math.maxInt(usize);
+    for ([_]usize{ 1, 2, 3, 7 }) |n_threads| {
+        const pool = try Pool.create(std.testing.allocator, n_threads);
+        defer pool.destroy(std.testing.allocator);
+        for ([_]usize{ 0, 1, 5, 1000 }) |count| {
+            var direct: [1000]std.atomic.Value(u64) = @splat(.init(0));
+            var pooled: [1000]std.atomic.Value(u64) = @splat(.init(0));
+            try forRange(error{Boom}, n_threads, count, Ctx{ .owner = &direct, .fail_at = none }, Ctx.f);
+            for (0..3) |_| {
+                @memset(&pooled, .init(0));
+                try forRangeOn(error{Boom}, pool, n_threads, count, Ctx{ .owner = &pooled, .fail_at = none }, Ctx.f);
+                for (direct[0..count], pooled[0..count]) |d, p| {
+                    try std.testing.expectEqual(d.load(.monotonic), p.load(.monotonic));
+                }
+            }
+            if (count > 0) try std.testing.expectError(error.Boom, pool.forRange(error{Boom}, count, Ctx{ .owner = &pooled, .fail_at = count - 1 }, Ctx.f));
+        }
+    }
 }

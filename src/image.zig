@@ -94,6 +94,10 @@ pub const Options = struct {
     observer_distance: f64 = 1e12,
     /// Threads for the ray tracing (0: one per CPU).
     n_threads: usize = 1,
+    /// A thread pool to run the ray tracing on instead of starting `n_threads` threads
+    /// (see `parallel.Pool`); set by `kerrzbb.Model`. Results do not depend
+    /// on it.
+    pool: ?*parallel.Pool = null,
     /// Include the image of the plunging region, from just outside the horizon
     /// to r_in.
     plunging: bool = false,
@@ -435,7 +439,7 @@ pub fn traceImage(
             }
         }
     };
-    try parallel.forRange(Error, opts.n_threads, opts.n_theta, Ctx{
+    try parallel.forRangeOn(Error, opts.pool, opts.n_threads, opts.n_theta, Ctx{
         .s = s,
         .r_in = r_in,
         .r_lo = plungeInnerRadius(T, s.metric, opts),

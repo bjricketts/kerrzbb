@@ -63,6 +63,8 @@ pub fn EmitterSet(comptime T: type) type {
         emitters: []Emitter(T),
         /// Threads for `binned`.
         n_threads: usize = 1,
+        /// A pool to run `binned` on instead of starting threads.
+        pool: ?*parallel.Pool = null,
         energy_grid: bool = true,
         grid_step: f64 = 0.02,
 
@@ -125,7 +127,7 @@ pub fn EmitterSet(comptime T: type) type {
                     }
                 }
             };
-            parallel.forRange(error{}, self.n_threads, out.len, Ctx{
+            parallel.forRangeOn(error{}, self.pool, self.n_threads, out.len, Ctx{
                 .spec = self,
                 .edges = edges,
                 .out = out,
@@ -169,7 +171,7 @@ pub fn EmitterSet(comptime T: type) type {
                     }
                 }
             };
-            parallel.forRange(error{}, self.n_threads, n_grid, GridCtx{
+            parallel.forRangeOn(error{}, self.pool, self.n_threads, n_grid, GridCtx{
                 .spec = self,
                 .nodes = nodes,
                 .u_lo = u_lo,

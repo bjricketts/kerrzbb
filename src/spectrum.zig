@@ -28,6 +28,7 @@ const plunge = @import("plunge.zig");
 const emission = @import("spectrum/emission.zig");
 const energy = @import("spectrum/energy.zig");
 const cache_mod = @import("spectrum/cache.zig");
+const parallel = @import("parallel.zig");
 
 const EmissionModel = emission.EmissionModel;
 const solveProfile = emission.solveProfile;
@@ -114,6 +115,10 @@ pub const Options = struct {
     /// Threads for the ray tracing, the returning-radiation kernel and the
     /// energy sums (0: one per CPU). Overrides the sub-options' `n_threads`.
     n_threads: usize = 1,
+    /// A thread pool for all three instead of starting `n_threads` threads
+    /// in each; overrides the sub-options' `pool`. `kerrzbb.Model` keeps one
+    /// made for `n_threads` and sets it. Results do not depend on it.
+    pool: ?*parallel.Pool = null,
     /// Emitters whose x0 = mu / (g ftilde^{1/4}) agree to this relative
     /// tolerance are merged (weighted-mean x0) before the energy sums. The
     /// value of N(E) changes at second order in the tolerance (1e-5 at 1e-3)
@@ -143,6 +148,8 @@ fn prepareOptions(comptime T: type, params: Params(T), opts_in: Options) Error!O
     var opts = opts_in;
     opts.image.n_threads = opts.n_threads;
     opts.returning.n_threads = opts.n_threads;
+    opts.image.pool = opts.pool;
+    opts.returning.pool = opts.pool;
     try checkParams(T, params);
     try checkPlungeOptions(T, params, opts);
     opts.image.plunging = params.plunging != null;
@@ -191,9 +198,10 @@ fn cachedImage(
     opts: Options,
 ) Error![]image.Sample(G) {
     const c = cache orelse return image.traceImage(G, allocator, geom.a, geom.incl, geom.r_in, opts.image);
-    // Keys ignore the thread count, which does not change results.
+    // Keys ignore the threads, which do not change results.
     var key_opts = opts.image;
     key_opts.n_threads = 0;
+    key_opts.pool = null;
     const key: GeometryKey = .{ .a = params.a.x, .incl = params.incl.x, .r_in = geom.r_in_key, .opts = key_opts };
     const e = c.entries(G);
     if (e.geometry) |g| if (std.meta.eql(g.key, key)) {
@@ -219,6 +227,7 @@ fn cachedKernel(
     const c = cache orelse return returning.buildKernel(G, allocator, geom.a, geom.r_in, params.limb_darkening, opts.returning);
     var key_opts = opts.returning;
     key_opts.n_threads = 0;
+    key_opts.pool = null;
     const key: KernelKey = .{ .a = params.a.x, .r_in = geom.r_in_key, .limb_darkening = params.limb_darkening, .opts = key_opts };
     const e = c.entries(G);
     if (e.kernel) |k| if (std.meta.eql(k.key, key)) {
@@ -254,6 +263,9 @@ pub fn Spectrum(comptime T: type) type {
         emitters: []Emitter(T),
         /// Threads for `binned`.
         n_threads: usize = 1,
+        /// The pool for `binned` (see `Options.pool`); it must outlive this
+        /// spectrum's use of `binned`.
+        pool: ?*parallel.Pool = null,
         energy_grid: bool = true,
         grid_step: f64 = 0.02,
 
@@ -344,6 +356,7 @@ pub fn Spectrum(comptime T: type) type {
                 .allocator = allocator,
                 .emitters = em,
                 .n_threads = opts.n_threads,
+                .pool = opts.pool,
                 .energy_grid = opts.energy_grid,
                 .grid_step = opts.grid_step,
             };
@@ -370,6 +383,7 @@ pub fn Spectrum(comptime T: type) type {
                 .allocator = self.allocator,
                 .emitters = self.emitters,
                 .n_threads = self.n_threads,
+                .pool = self.pool,
                 .energy_grid = self.energy_grid,
                 .grid_step = self.grid_step,
             };
