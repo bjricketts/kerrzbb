@@ -515,6 +515,65 @@ pub fn tracePixels(
 }
 
 // ---------------------------------------------------------------------------
+// Single rays and rings (validation/ring_benchmark.zig)
+
+/// Where one ray crosses the disc plane and the emitter's redshift there.
+pub fn RaySample(comptime T: type) type {
+    return struct { r: T, g: T, captured: bool };
+}
+
+/// Traces single rays for one (a, incl), reusing the metric between rays.
+pub fn Tracer(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        s: Setup(T),
+
+        pub fn init(a: T, incl: T, distance: f64) Self {
+            return .{ .s = Setup(T).init(a, incl, distance) };
+        }
+
+        /// First equatorial crossing of the ray with impact parameters
+        /// (alpha, beta), with the Keplerian or plunging redshift there.
+        pub fn ray(self: Self, alpha: T, beta: T) RaySample(T) {
+            const hit = self.s.cross(alpha, beta);
+            if (hit.captured) return .{ .r = hit.r, .g = .zero, .captured = true };
+            return .{ .r = hit.r, .g = self.s.emissionAt(hit).g, .captured = false };
+        }
+    };
+}
+
+/// One sample of a ring of constant disc radius.
+pub const RingSample = struct {
+    /// Image radius of the ring at this image angle.
+    rho: f64,
+    /// Radius of the traced crossing (equals the ring radius to the contour
+    /// tolerance).
+    r: f64,
+    g: f64,
+    cos_em: f64,
+    /// Image-angle Jacobian |d alpha d beta / (dr d theta)| = rho / (dr/drho).
+    jac: f64,
+};
+
+/// Samples of the ring r = r_target at the image angles
+/// theta_j = 2 pi j / out.len, j = 0, ..., out.len - 1: one contour solve and
+/// one traced ray each. Values only.
+pub fn traceRing(a: f64, incl: f64, r_target: f64, out: []RingSample, distance: f64) Error!void {
+    try checkParameters(a, incl);
+    const s = Setup(D1).init(.promote(a), .promote(incl), distance);
+    const n: f64 = @floatFromInt(out.len);
+    for (out, 0..) |*o, j| {
+        const theta = 2.0 * std.math.pi * @as(f64, @floatFromInt(j)) / n;
+        const rho = try contourValue(a, incl, distance, theta, r_target);
+        const ab = toImpact(D1, D1.promote(rho).diff(0), theta);
+        const hit = s.cross(ab[0], ab[1]);
+        if (hit.captured) return Error.ContourNotConverged;
+        const em = s.emissionAt(hit);
+        o.* = .{ .rho = rho, .r = hit.r.x, .g = em.g.x, .cos_em = em.cos_em.x, .jac = rho / hit.r.dx[0] };
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 
 const testing = std.testing;
@@ -589,6 +648,43 @@ test "weak-lensing projected area" {
         for (samples) |smp| area += smp.weight.x;
         const flat = std.math.pi * @cos(deg(i_deg)) * (opts.r_out * opts.r_out - r_in * r_in);
         try testing.expectApproxEqRel(flat, area, 1e-3);
+    }
+}
+
+test "rings land on their radius and integrate to the image area" {
+    const r_b = 30.0;
+    for ([_][2]f64{ .{ 0.9, 30 }, .{ 0.5, 70 } }) |p| {
+        const a = p[0];
+        const incl = deg(p[1]);
+        const r_in = disc.iscoRadius(D0, .promote(a)).x;
+
+        // Area of the image of r_in <= r <= r_b from the boundary-fitted grid.
+        const opts: Options = .{ .n_theta = 128, .n_rho = 64, .n_outer = 2, .r_break = r_b, .r_out = r_b * (1 + 1e-9) };
+        const samples = try traceImage(D0, testing.allocator, .promote(a), .promote(incl), .promote(r_in), opts);
+        defer testing.allocator.free(samples);
+        var area_image: f64 = 0;
+        for (samples[0 .. opts.n_theta * opts.n_rho]) |smp| area_image += smp.weight.x;
+
+        // The same area from rings: Gauss-Legendre in log r, trapezoid in theta.
+        const n_r = 24;
+        const m = 64;
+        var x: [n_r]f64 = @splat(0);
+        var w: [n_r]f64 = @splat(0);
+        quadrature.gaussLegendre(&x, &w);
+        var ring: [m]RingSample = @splat(.{ .rho = 0, .r = 0, .g = 0, .cos_em = 0, .jac = 0 });
+        const log_span = @log(r_b / r_in);
+        var area_rings: f64 = 0;
+        for (x, w) |xi, wi| {
+            const r = r_in * @exp(0.5 * (xi + 1) * log_span);
+            try traceRing(a, incl, r, &ring, 1e12);
+            var sum: f64 = 0;
+            for (ring) |smp| {
+                try testing.expectApproxEqRel(r, smp.r, 1e-9);
+                sum += smp.jac;
+            }
+            area_rings += r * log_span * 0.5 * wi * sum * (2.0 * std.math.pi / m);
+        }
+        try testing.expectApproxEqRel(area_image, area_rings, 1e-7);
     }
 }
 

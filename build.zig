@@ -129,4 +129,18 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_escaping.addArgs(args);
     const escaping_step = b.step("escaping-flux", "Local emitted and escaping flux against radius (see validation/escaping_flux.py)");
     escaping_step.dependOn(&run_escaping.step);
+
+    const ring_bench = b.addExecutable(.{
+        .name = "ring-benchmark",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("validation/ring_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kerrzbb", .module = mod }},
+        }),
+    });
+    const run_ring_bench = b.addRunArtifact(ring_bench);
+    if (b.args) |args| run_ring_bench.addArgs(args);
+    const ring_bench_step = b.step("ring-benchmark", "Time the disc-integration schemes with real rays (see validation/ring_benchmark.py)");
+    ring_bench_step.dependOn(&run_ring_bench.step);
 }
