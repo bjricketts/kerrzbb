@@ -24,6 +24,11 @@
 //!
 //! Also timed: single forward rays (values only and with two derivative
 //! slots), and one ring sample (one contour solve plus one ray).
+//!
+//! The boundary-fitted images and the ring sets are also traced on a thread
+//! pool with one thread per CPU ("threads", "trace_threads_s" in the
+//! manifest), and must equal the one-thread result bit for bit; the pixel
+//! grid has no threaded version.
 
 const std = @import("std");
 const kbb = @import("kerrzbb");
@@ -57,6 +62,8 @@ const Case = struct {
     tag: u32,
     /// The disc between r_in and r_line_out only: no weak-field region.
     base: image.Options,
+    /// For the threaded timings.
+    pool: *kbb.parallel.Pool,
 };
 
 const Manifest = struct {
@@ -97,13 +104,14 @@ fn writeImageRows(c: Case, name: []const u8, samples: []const image.Sample(D0)) 
 
 /// Best of `reps` runs of `traceImage` (pixels: false) or `tracePixels`
 /// (pixels: true); the caller owns the samples of the last run.
-fn timedImage(c: Case, pixels: bool, n_theta: usize, n_rho: usize, reps: usize) !struct { samples: []image.Sample(D0), t: f64 } {
+fn timedImage(c: Case, pixels: bool, n_theta: usize, n_rho: usize, reps: usize, pool: ?*kbb.parallel.Pool) !struct { samples: []image.Sample(D0), t: f64 } {
     var best: f64 = std.math.inf(f64);
     var last: ?[]image.Sample(D0) = null;
     errdefer if (last) |l| c.allocator.free(l);
     var opts = c.base;
     opts.n_theta = n_theta;
     opts.n_rho = n_rho;
+    opts.pool = pool;
     for (0..reps) |_| {
         if (last) |l| c.allocator.free(l);
         last = null;
@@ -120,14 +128,17 @@ fn timedImage(c: Case, pixels: bool, n_theta: usize, n_rho: usize, reps: usize) 
 fn benchBoundaryFitted(c: Case) !void {
     for (image_grids) |grid| {
         const n = grid[0] * grid[1];
-        const res = try timedImage(c, false, grid[0], grid[1], repsFor(n));
+        const res = try timedImage(c, false, grid[0], grid[1], repsFor(n), null);
         defer c.allocator.free(res.samples);
+        const par = try timedImage(c, false, grid[0], grid[1], repsFor(n), c.pool);
+        defer c.allocator.free(par.samples);
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(res.samples), std.mem.sliceAsBytes(par.samples))) return error.ThreadedImageDiffers;
         const name = try std.fmt.allocPrint(c.allocator, "i{d}_image_{d}x{d}.f64", .{ c.tag, grid[0], grid[1] });
         defer c.allocator.free(name);
         // The strong-field samples come first; the two weak-field rows are dropped.
         try writeImageRows(c, name, res.samples[0..n]);
-        try c.man.entry("{{\"kind\": \"image\", \"incl\": {d}, \"n_theta\": {d}, \"n_rho\": {d}, \"samples\": {d}, \"trace_s\": {e}, \"file\": \"{s}\"}}", .{ c.incl_deg, grid[0], grid[1], n, res.t, name });
-        std.debug.print("boundary-fitted {d:5}x{d:<5} samples {d:8}  trace {d:9.3} ms\n", .{ grid[0], grid[1], n, res.t * 1e3 });
+        try c.man.entry("{{\"kind\": \"image\", \"incl\": {d}, \"n_theta\": {d}, \"n_rho\": {d}, \"samples\": {d}, \"trace_s\": {e}, \"threads\": {d}, \"trace_threads_s\": {e}, \"file\": \"{s}\"}}", .{ c.incl_deg, grid[0], grid[1], n, res.t, c.pool.size(), par.t, name });
+        std.debug.print("boundary-fitted {d:5}x{d:<5} samples {d:8}  trace {d:9.3} ms, {d} threads {d:9.3} ms\n", .{ grid[0], grid[1], n, res.t * 1e3, c.pool.size(), par.t * 1e3 });
     }
 
     // The default grid with derivatives in (a, i), for the cost of the duals.
@@ -150,7 +161,7 @@ fn benchBoundaryFitted(c: Case) !void {
 fn benchPixels(c: Case) !void {
     for (pixel_grids) |grid| {
         const n = grid[0] * grid[1];
-        const res = try timedImage(c, true, grid[0], grid[1], repsFor(n));
+        const res = try timedImage(c, true, grid[0], grid[1], repsFor(n), null);
         defer c.allocator.free(res.samples);
         // tracePixels appends the weak-field samples (base.n_theta x base.n_outer) last.
         const kept = res.samples.len - c.base.n_theta * c.base.n_outer;
@@ -162,31 +173,42 @@ fn benchPixels(c: Case) !void {
     }
 }
 
-/// Trace one ring of `m` samples per radius, best of `reps` runs. Writes the
-/// radii file (with any extra `radius_rows`, such as quadrature weights) and
-/// the samples as rows [g, jac, r, cos_em], ring-major, and a manifest entry.
+/// Best of `reps` timings of tracing a ring of out.len / radii.len samples
+/// per radius into `out`, on `pool` or the caller.
+fn timedRings(c: Case, pool: ?*kbb.parallel.Pool, radii: []const f64, out: []image.RingSample, reps: usize) !f64 {
+    var best: f64 = std.math.inf(f64);
+    for (0..reps) |_| {
+        var timer = try std.time.Timer.start();
+        try image.traceRings(pool, c.a, c.incl, radii, out, distance);
+        best = @min(best, seconds(timer.read()));
+    }
+    return best;
+}
+
+/// Trace one ring of `m` samples per radius, best of `reps` runs, on one
+/// thread and on the pool. Writes the radii file (with any extra
+/// `radius_rows`, such as quadrature weights) and the samples as rows
+/// [g, jac, r, cos_em], ring-major, and a manifest entry.
 fn benchRingSet(c: Case, kind: []const u8, radii: []const f64, radius_rows: []const f64, m: usize) !void {
     const rows = try c.allocator.alloc(f64, 4 * radii.len * m);
     defer c.allocator.free(rows);
-    const ring = try c.allocator.alloc(image.RingSample, m);
-    defer c.allocator.free(ring);
-    var best: f64 = std.math.inf(f64);
-    for (0..repsFor(radii.len * m * 20)) |_| {
-        var timer = try std.time.Timer.start();
-        for (radii, 0..) |r, k| {
-            try image.traceRing(c.a, c.incl, r, ring, distance);
-            for (ring, 0..) |s, j| rows[4 * (k * m + j) ..][0..4].* = .{ s.g, s.jac, s.r, s.cos_em };
-        }
-        best = @min(best, seconds(timer.read()));
-    }
+    const rings = try c.allocator.alloc(image.RingSample, 2 * radii.len * m);
+    defer c.allocator.free(rings);
+    const serial = rings[0 .. radii.len * m];
+    const pooled = rings[radii.len * m ..];
+    const reps = repsFor(radii.len * m * 20);
+    const best = try timedRings(c, null, radii, serial, reps);
+    const par = try timedRings(c, c.pool, radii, pooled, reps);
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(serial), std.mem.sliceAsBytes(pooled))) return error.ThreadedRingsDiffer;
+    for (serial, 0..) |s, i| rows[4 * i ..][0..4].* = .{ s.g, s.jac, s.r, s.cos_em };
     const rname = try std.fmt.allocPrint(c.allocator, "i{d}_{s}_{d}x{d}_radii.f64", .{ c.tag, kind, radii.len, m });
     defer c.allocator.free(rname);
     const sname = try std.fmt.allocPrint(c.allocator, "i{d}_{s}_{d}x{d}.f64", .{ c.tag, kind, radii.len, m });
     defer c.allocator.free(sname);
     try writeF64(c.dir, rname, radius_rows);
     try writeF64(c.dir, sname, rows);
-    try c.man.entry("{{\"kind\": \"{s}\", \"incl\": {d}, \"n_radii\": {d}, \"m\": {d}, \"samples\": {d}, \"trace_s\": {e}, \"radii\": \"{s}\", \"file\": \"{s}\"}}", .{ kind, c.incl_deg, radii.len, m, radii.len * m, best, rname, sname });
-    std.debug.print("rings {s:10} radii {d:3} M {d:4} samples {d:8}  trace {d:9.3} ms\n", .{ kind, radii.len, m, radii.len * m, best * 1e3 });
+    try c.man.entry("{{\"kind\": \"{s}\", \"incl\": {d}, \"n_radii\": {d}, \"m\": {d}, \"samples\": {d}, \"trace_s\": {e}, \"threads\": {d}, \"trace_threads_s\": {e}, \"radii\": \"{s}\", \"file\": \"{s}\"}}", .{ kind, c.incl_deg, radii.len, m, radii.len * m, best, c.pool.size(), par, rname, sname });
+    std.debug.print("rings {s:10} radii {d:3} M {d:4} samples {d:8}  trace {d:9.3} ms, {d} threads {d:9.3} ms\n", .{ kind, radii.len, m, radii.len * m, best * 1e3, c.pool.size(), par * 1e3 });
 }
 
 /// Chebyshev points of the second kind in log r on [r_in, r_line_out].
@@ -232,7 +254,7 @@ fn benchGaussRings(c: Case) !void {
 /// Cost of one ray (values only and with d/da, d/di), from retracing the
 /// 128x64 boundary-fitted sample positions, and of one ring sample.
 fn benchPrimitives(c: Case) !void {
-    const res = try timedImage(c, false, 128, 64, 1);
+    const res = try timedImage(c, false, 128, 64, 1, null);
     defer c.allocator.free(res.samples);
     const pts = res.samples[0 .. 128 * 64];
     const nf: f64 = @floatFromInt(pts.len);
@@ -265,7 +287,7 @@ fn benchPrimitives(c: Case) !void {
     std.debug.print("one ray {d:.3} us; with d/da, d/di {d:.3} us; one ring sample (contour + ray) {d:.3} us\n", .{ best0 / nf * 1e6, best2 / nf * 1e6, per_ring_sample * 1e6 });
 }
 
-fn runCase(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, a: f64, incl_deg: f64) !void {
+fn runCase(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, pool: *kbb.parallel.Pool, a: f64, incl_deg: f64) !void {
     const c: Case = .{
         .allocator = allocator,
         .dir = dir,
@@ -276,6 +298,7 @@ fn runCase(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, a: f64
         .r_in = kbb.disc.iscoRadius(D0, .promote(a)).x,
         .tag = @intFromFloat(@round(incl_deg)),
         .base = .{ .r_break = r_line_out, .r_out = r_line_out * (1 + 1e-9), .n_outer = 2, .n_threads = 1, .observer_distance = distance },
+        .pool = pool,
     };
     std.debug.print("\n== a = {d}, i = {d} deg, r_in = {d:.4}, r_out = {d}\n", .{ a, incl_deg, c.r_in, r_line_out });
     try benchPrimitives(c);
@@ -311,7 +334,9 @@ pub fn main() !void {
     const w = &fw.interface;
     try w.print("{{\"a\": {d}, \"r_line_out\": {d}, \"entries\": [", .{ a, r_line_out });
     var man: Manifest = .{ .w = w };
-    for (incls.items) |incl| try runCase(allocator, dir, &man, a, incl);
+    const pool = try kbb.parallel.Pool.create(allocator, 0);
+    defer pool.destroy(allocator);
+    for (incls.items) |incl| try runCase(allocator, dir, &man, pool, a, incl);
     try w.writeAll("\n]}\n");
     try w.flush();
     std.debug.print("\nwrote {s}/manifest.json; next: zig build ring-kernel -Doptimize=ReleaseFast -- {s}\n", .{ out_dir, out_dir });

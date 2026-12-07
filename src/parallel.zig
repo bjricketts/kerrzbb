@@ -194,6 +194,47 @@ pub const Pool = struct {
         for (results[0..n]) |r| try r;
     }
 
+    /// Call `func(ctx, k, j)` for every item j < count on the pool's workers
+    /// k, handing items out one at a time from a shared counter, so uneven
+    /// items, or workers on slower cores, still finish together. Every item
+    /// runs even if some fail; the error returned is that of the failing
+    /// item with the lowest index, whichever worker ran it.
+    pub fn forEach(
+        self: *Pool,
+        comptime E: type,
+        count: usize,
+        ctx: anytype,
+        comptime func: fn (@TypeOf(ctx), usize, usize) E!void,
+    ) E!void {
+        const Failure = struct { item: usize, err: E };
+        var next = std.atomic.Value(usize).init(0);
+        var failures: [max_threads]?Failure = @splat(null);
+        const Items = struct {
+            ctx: @TypeOf(ctx),
+            count: usize,
+            next: *std.atomic.Value(usize),
+            failures: *[max_threads]?Failure,
+
+            fn run(c: @This(), k: usize) void {
+                while (true) {
+                    const j = c.next.fetchAdd(1, .monotonic);
+                    if (j >= c.count) return;
+                    func(c.ctx, k, j) catch |e| {
+                        // Items reach a worker in increasing order.
+                        if (c.failures[k] == null) c.failures[k] = .{ .item = j, .err = e };
+                    };
+                }
+            }
+        };
+        self.run(Items{ .ctx = ctx, .count = count, .next = &next, .failures = &failures }, Items.run);
+        var first: ?Failure = null;
+        for (failures[0..self.size()]) |f| {
+            const fail = f orelse continue;
+            if (first == null or fail.item < first.?.item) first = fail;
+        }
+        if (first) |f| return f.err;
+    }
+
     fn worker(self: *Pool, k: usize) void {
         var seen: u64 = 0;
         self.mutex.lock();
@@ -341,6 +382,32 @@ test "forRange on a pool splits like forRange and propagates errors" {
                 }
             }
             if (count > 0) try std.testing.expectError(error.Boom, pool.forRange(error{Boom}, count, Ctx{ .owner = &pooled, .fail_at = count - 1 }, Ctx.f));
+        }
+    }
+}
+
+test "forEach runs every item once and reports the lowest failing item" {
+    const Ctx = struct {
+        hits: []std.atomic.Value(u32),
+        fail: [2]usize,
+        fn f(self: @This(), k: usize, j: usize) error{ Low, High }!void {
+            _ = k;
+            _ = self.hits[j].fetchAdd(1, .monotonic);
+            if (j == self.fail[0]) return error.Low;
+            if (j == self.fail[1]) return error.High;
+        }
+    };
+    const none = std.math.maxInt(usize);
+    for ([_]usize{ 1, 2, 5 }) |n_threads| {
+        const pool = try Pool.create(std.testing.allocator, n_threads);
+        defer pool.destroy(std.testing.allocator);
+        for (0..50) |_| {
+            var hits: [300]std.atomic.Value(u32) = @splat(.init(0));
+            try pool.forEach(error{ Low, High }, hits.len, Ctx{ .hits = &hits, .fail = .{ none, none } }, Ctx.f);
+            for (hits) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
+            @memset(&hits, .init(0));
+            try std.testing.expectError(error.Low, pool.forEach(error{ Low, High }, hits.len, Ctx{ .hits = &hits, .fail = .{ 17, 250 } }, Ctx.f));
+            for (hits) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
         }
     }
 }

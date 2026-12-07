@@ -560,21 +560,143 @@ pub const RingSample = struct {
 };
 
 /// Samples of the ring r = r_target at the image angles
-/// theta_j = 2 pi j / out.len, j = 0, ..., out.len - 1: one contour solve and
-/// one traced ray each. Values only.
+/// theta_j = 2 pi j / out.len, j = 0, ..., out.len - 1, each from one traced
+/// ray at the contour radius. Values only.
+///
+/// The contour radius of each sample starts Newton's method from a
+/// prediction made from the samples before it (`predictContour`), which
+/// usually lands it in two or three rays; the first sample, and any whose
+/// iteration fails, use the bracketed solve `contourValue` instead.
 pub fn traceRing(a: f64, incl: f64, r_target: f64, out: []RingSample, distance: f64) Error!void {
+    _ = try traceRingCounted(a, incl, r_target, out, distance);
+}
+
+/// `traceRing`, returning how many samples after the first fell back to the
+/// bracketed solve.
+fn traceRingCounted(a: f64, incl: f64, r_target: f64, out: []RingSample, distance: f64) Error!usize {
     try checkParameters(a, incl);
     const s = Setup(D1).init(.promote(a), .promote(incl), distance);
-    const n: f64 = @floatFromInt(out.len);
+    var fallbacks: usize = 0;
     for (out, 0..) |*o, j| {
-        const theta = 2.0 * std.math.pi * @as(f64, @floatFromInt(j)) / n;
+        const theta = ringAngle(j, out.len);
+        const guess = predictContour(out[0..j], out.len, incl, r_target);
+        const newton = if (guess) |x0| ringNewton(s, theta, r_target, x0) else null;
+        if (newton) |smp| {
+            o.* = smp;
+            continue;
+        }
+        if (j > 0) fallbacks += 1;
         const rho = try contourValue(a, incl, distance, theta, r_target);
-        const ab = toImpact(D1, D1.promote(rho).diff(0), theta);
-        const hit = s.cross(ab[0], ab[1]);
-        if (hit.captured) return Error.ContourNotConverged;
-        const em = s.emissionAt(hit);
-        o.* = .{ .rho = rho, .r = hit.r.x, .g = em.g.x, .cos_em = em.cos_em.x, .jac = rho / hit.r.dx[0] };
+        o.* = ringSampleAt(s, theta, rho) orelse return Error.ContourNotConverged;
     }
+    return fallbacks;
+}
+
+fn ringAngle(j: usize, n: usize) f64 {
+    return 2.0 * std.math.pi * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(n));
+}
+
+/// Flat-space image radius of the ring r at image angle theta:
+/// r / sqrt(cos^2 theta + sin^2 theta / cos^2 i).
+fn flatContour(incl: f64, theta: f64, r: f64) f64 {
+    const ci = @cos(incl);
+    return r / @sqrt(@cos(theta) * @cos(theta) + @sin(theta) * @sin(theta) / (ci * ci));
+}
+
+/// The contour radius of the next sample of a ring of `n`, from the samples
+/// `prev` before it: the ratio q = rho / flatContour is smooth in theta, so
+/// it is extrapolated from the last three ratios (quadratic), two (linear)
+/// or one (constant). Null for the first sample.
+fn predictContour(prev: []const RingSample, n: usize, incl: f64, r: f64) ?f64 {
+    const j = prev.len;
+    if (j == 0) return null;
+    const Q = struct {
+        fn q(p: []const RingSample, k: usize, len: usize, i: f64, rr: f64) f64 {
+            return p[k].rho / flatContour(i, ringAngle(k, len), rr);
+        }
+    };
+    const q1 = Q.q(prev, j - 1, n, incl, r);
+    const q_next = if (j == 1)
+        q1
+    else if (j == 2)
+        2 * q1 - Q.q(prev, 0, n, incl, r)
+    else
+        3 * q1 - 3 * Q.q(prev, j - 2, n, incl, r) + Q.q(prev, j - 3, n, incl, r);
+    return q_next * flatContour(incl, ringAngle(j, n), r);
+}
+
+/// The ring sample at contour radius rho, or null if its ray is captured.
+fn ringSampleAt(s: Setup(D1), theta: f64, rho: f64) ?RingSample {
+    const ab = toImpact(D1, D1.promote(rho).diff(0), theta);
+    const hit = s.cross(ab[0], ab[1]);
+    if (hit.captured) return null;
+    return ringSample(s, hit, rho);
+}
+
+fn ringSample(s: Setup(D1), hit: Setup(D1).Hit, rho: f64) RingSample {
+    const em = s.emissionAt(hit);
+    return .{ .rho = rho, .r = hit.r.x, .g = em.g.x, .cos_em = em.cos_em.x, .jac = rho / hit.r.dx[0] };
+}
+
+/// Newton's method for the contour radius from `x0`, keeping the traced ray
+/// of the best point so that it is the sample: it stops when |r - r_target|
+/// <= 1e-12 r_target, or, once a step gains less than a factor of ten (kerrz's
+/// noise in the crossing radius, ~1e-8 relative near the ISCO), at the best
+/// point if that is within 1e-7 r_target. Null, for the bracketed solve to
+/// take over, if a ray is captured or escapes, dr/drho is not positive, a step
+/// moves rho by more than half, or six rays do not get there.
+fn ringNewton(s: Setup(D1), theta: f64, r_target: f64, x0: f64) ?RingSample {
+    const Best = struct { x: f64, hit: Setup(D1).Hit, err: f64 };
+    var best: ?Best = null;
+    var x = x0;
+    for (0..6) |_| {
+        const ab = toImpact(D1, D1.promote(x).diff(0), theta);
+        const hit = s.cross(ab[0], ab[1]);
+        if (hit.captured or hit.escaped) return null;
+        const f = hit.r.x - r_target;
+        const dr = hit.r.dx[0];
+        if (!(dr > 0)) return null;
+        const err = @abs(f);
+        const stalled = if (best) |b| err > 0.1 * b.err else false;
+        if (best == null or err < best.?.err) best = .{ .x = x, .hit = hit, .err = err };
+        if (err <= 1e-12 * r_target) break;
+        if (stalled and best.?.err <= 1e-7 * r_target) break;
+        const step = f / dr;
+        if (!(@abs(step) <= 0.5 * x)) return null;
+        x -= step;
+    }
+    const b = best orelse return null;
+    if (!(b.err <= 1e-7 * r_target)) return null;
+    return ringSample(s, b.hit, b.x);
+}
+
+/// `traceRing` for every radius in `radii`: `out` holds radii.len rings of
+/// out.len / radii.len samples, ring k at out[k * m ..][0..m]. Whole rings
+/// are handed out to the workers of `pool` (one at a time, see
+/// `parallel.Pool.forEach`), so the samples of a ring are traced in order by
+/// one thread and the result does not depend on the pool; null traces them
+/// on the caller.
+pub fn traceRings(pool: ?*parallel.Pool, a: f64, incl: f64, radii: []const f64, out: []RingSample, distance: f64) Error!void {
+    try checkParameters(a, incl);
+    if (radii.len == 0) return;
+    std.debug.assert(out.len % radii.len == 0);
+    const m = out.len / radii.len;
+    const Rings = struct {
+        a: f64,
+        incl: f64,
+        radii: []const f64,
+        out: []RingSample,
+        m: usize,
+        distance: f64,
+
+        fn one(c: @This(), k: usize, j: usize) Error!void {
+            _ = k;
+            try traceRing(c.a, c.incl, c.radii[j], c.out[j * c.m ..][0..c.m], c.distance);
+        }
+    };
+    const ctx: Rings = .{ .a = a, .incl = incl, .radii = radii, .out = out, .m = m, .distance = distance };
+    if (pool) |p| return p.forEach(Error, radii.len, ctx, Rings.one);
+    for (0..radii.len) |j| try Rings.one(ctx, 0, j);
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +813,51 @@ test "rings land on their radius and integrate to the image area" {
             area_rings += r * log_span * 0.5 * wi * sum * (2.0 * std.math.pi / @as(f64, m));
         }
         try testing.expectApproxEqRel(area_image, area_rings, 1e-7);
+    }
+}
+
+test "predicted ring contours agree with the bracketed solve and rarely fall back" {
+    for ([_][2]f64{ .{ 0.9, 30 }, .{ 0.9, 80 }, .{ 0.5, 60 }, .{ 0.998, 75 } }) |p| {
+        const a = p[0];
+        const incl = deg(p[1]);
+        const r_in = disc.iscoRadius(D0, .promote(a)).x;
+        for ([_]f64{ 1.0, 1.5, 20, 400 }) |scale| {
+            const r = r_in * scale;
+            for ([_]usize{ 32, 64 }) |m| {
+                var ring: [64]RingSample = @splat(.{ .rho = 0, .r = 0, .g = 0, .cos_em = 0, .jac = 0 });
+                const fallbacks = try traceRingCounted(a, incl, r, ring[0..m], 1e12);
+                try testing.expect(fallbacks <= m / 4);
+                for (ring[0..m], 0..) |smp, j| {
+                    const rho = try contourValue(a, incl, 1e12, ringAngle(j, m), r);
+                    // Both stop within kerrz's noise in the crossing radius.
+                    try testing.expectApproxEqRel(rho, smp.rho, 1e-6);
+                    try testing.expectApproxEqRel(r, smp.r, 1e-6);
+                }
+            }
+        }
+    }
+}
+
+test "rings traced on a pool equal rings traced in turn" {
+    const a = 0.9;
+    const incl = deg(60);
+    const r_in = disc.iscoRadius(D0, .promote(a)).x;
+    var radii: [7]f64 = @splat(0);
+    for (&radii, 0..) |*r, k| r.* = r_in * @exp(0.8 * @as(f64, @floatFromInt(k)));
+    const m = 32;
+    var serial: [radii.len * m]RingSample = @splat(.{ .rho = 0, .r = 0, .g = 0, .cos_em = 0, .jac = 0 });
+    var pooled = serial;
+    try traceRings(null, a, incl, &radii, &serial, 1e12);
+    const pool = try parallel.Pool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    for (0..2) |_| {
+        try traceRings(pool, a, incl, &radii, &pooled, 1e12);
+        for (serial, pooled) |x, y| try testing.expectEqual(x, y);
+    }
+    for (radii, 0..) |r, k| {
+        var one: [m]RingSample = @splat(.{ .rho = 0, .r = 0, .g = 0, .cos_em = 0, .jac = 0 });
+        try traceRing(a, incl, r, &one, 1e12);
+        for (one, serial[k * m ..][0..m]) |x, y| try testing.expectEqual(x, y);
     }
 }
 
