@@ -30,8 +30,9 @@
 //! Threads: a `ChebRings` is read-only once built, and every function taking
 //! `*const ChebRings` may run on it concurrently; a `Ring` is scratch for one
 //! thread. The kernels split their work over threads that each own a `Ring`
-//! and a buffer allocated before the threads start, so no thread allocates,
-//! and each writes only its own entries of the result. Every level (panels)
+//! and a buffer allocated before the threads start, so no thread allocates;
+//! threads take levels or rings one at a time from a shared counter, and
+//! each writes only the entries of the result for the items it took. Every level (panels)
 //! or ring (rings at given radii) is computed from the same state whichever
 //! thread takes it, and sums run in a fixed order, so the kernels are
 //! bitwise independent of the number of threads.
@@ -814,16 +815,30 @@ fn workerCount(n_threads: usize, count: usize) usize {
     return @max(1, @min(threadCount(n_threads), count));
 }
 
-/// Run `Ctx.work(ctx, k)` for each worker k on its own thread. Worker k of
-/// n takes items k, k + n, ..., which spreads uneven items over workers.
-fn runWorkers(n_workers: usize, ctx: anytype) void {
-    const Ctx = @TypeOf(ctx);
-    const Run = struct {
-        fn run(c: Ctx, start: usize, end: usize) error{}!void {
-            for (start..end) |k| c.work(k);
+/// Run `ctx.item(k, j)` for every item j < count, on `n_workers` threads
+/// numbered k. Items are handed out one at a time from a shared counter, so a
+/// thread on a slower core, or one that started late, takes fewer items.
+/// The counter only picks which thread does an item; joining the threads
+/// makes every item's writes visible to the caller.
+fn runWorkers(n_workers: usize, count: usize, ctx: anytype) void {
+    var next = std.atomic.Value(usize).init(0);
+    const Shared = struct {
+        ctx: @TypeOf(ctx),
+        next: *std.atomic.Value(usize),
+        count: usize,
+
+        fn run(c: @This(), start: usize, end: usize) error{}!void {
+            for (start..end) |k| {
+                while (true) {
+                    const j = c.next.fetchAdd(1, .monotonic);
+                    if (j >= c.count) break;
+                    c.ctx.item(k, j);
+                }
+            }
         }
     };
-    parallel.forRange(error{}, n_workers, n_workers, ctx, Run.run) catch |e| switch (e) {};
+    const shared: Shared = .{ .ctx = ctx, .next = &next, .count = count };
+    parallel.forRange(error{}, n_workers, n_workers, shared, Shared.run) catch |e| switch (e) {};
 }
 
 /// int G_l(r) dr from r_in to r_out for each level l into `out`, on panels
@@ -842,7 +857,7 @@ pub fn kernelPanels(allocator: std.mem.Allocator, cr: *const ChebRings, levels: 
     const stride = maxKinks(cr) + 2;
     const breaks = try allocator.alloc(f64, n_workers * stride);
     defer allocator.free(breaks);
-    runWorkers(n_workers, PanelWork{ .cr = cr, .rule = rule, .levels = levels, .out = out, .slots = slots.slots, .breaks = breaks, .stride = stride });
+    runWorkers(n_workers, levels.len, PanelWork{ .cr = cr, .rule = rule, .levels = levels, .out = out, .slots = slots.slots, .breaks = breaks, .stride = stride });
 }
 
 const PanelWork = struct {
@@ -854,13 +869,10 @@ const PanelWork = struct {
     breaks: []f64,
     stride: usize,
 
-    fn work(self: PanelWork, k: usize) void {
-        const ring = &self.slots[k].ring;
+    /// Level j on worker k's ring and buffer.
+    fn item(self: PanelWork, k: usize, j: usize) void {
         const brk = self.breaks[k * self.stride ..][0..self.stride];
-        var j = k;
-        while (j < self.levels.len) : (j += self.slots.len) {
-            self.out[j] = levelKernel(self.cr, ring, self.rule, self.levels[j], brk);
-        }
+        self.out[j] = levelKernel(self.cr, &self.slots[k].ring, self.rule, self.levels[j], brk);
     }
 };
 
@@ -911,7 +923,7 @@ pub fn kernelRings(allocator: std.mem.Allocator, g: []const f64, w: []const f64,
     defer slots.deinit(allocator);
     const rows = try allocator.alloc(f64, n * levels.len);
     defer allocator.free(rows);
-    runWorkers(n_workers, RingWork{ .tr = &tr, .g = g, .w = w, .m = m, .levels = levels, .rows = rows, .slots = slots.slots });
+    runWorkers(n_workers, n, RingWork{ .tr = &tr, .g = g, .w = w, .m = m, .levels = levels, .rows = rows, .slots = slots.slots });
     @memset(out, 0);
     for (weights, 0..) |wt, k| {
         for (out, rows[k * levels.len ..][0..levels.len]) |*o, value| o.* += wt * value;
@@ -927,21 +939,18 @@ const RingWork = struct {
     rows: []f64,
     slots: []Slot,
 
-    fn work(self: RingWork, k: usize) void {
+    /// G of ring i at every level, on worker k's ring.
+    fn item(self: RingWork, k: usize, i: usize) void {
         const ring = &self.slots[k].ring;
         const m = self.m;
-        const n_rings = self.g.len / m;
-        var i = k;
-        while (i < n_rings) : (i += self.slots.len) {
-            self.tr.coefficients(self.g[m * i ..][0..m], ring.g_cos, ring.g_sin);
-            self.tr.coefficients(self.w[m * i ..][0..m], ring.w_cos, ring.w_sin);
-            self.tr.derivative(ring.g_cos, ring.g_sin, ring.deriv);
-            ring.findExtrema();
-            ring.antiderivativeAtExtrema();
-            ring.forgetCrossings();
-            const row = self.rows[i * self.levels.len ..][0..self.levels.len];
-            for (self.levels, row) |level, *v| v.* = ring.cumulative(level);
-        }
+        self.tr.coefficients(self.g[m * i ..][0..m], ring.g_cos, ring.g_sin);
+        self.tr.coefficients(self.w[m * i ..][0..m], ring.w_cos, ring.w_sin);
+        self.tr.derivative(ring.g_cos, ring.g_sin, ring.deriv);
+        ring.findExtrema();
+        ring.antiderivativeAtExtrema();
+        ring.forgetCrossings();
+        const row = self.rows[i * self.levels.len ..][0..self.levels.len];
+        for (self.levels, row) |level, *v| v.* = ring.cumulative(level);
     }
 };
 
