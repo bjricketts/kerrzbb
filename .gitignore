@@ -13,3 +13,4 @@ validation/fullkerr/build/
 validation/*.json
 validation/*.csv
 validation/derivative_scan.zig
+ring_benchmark_out/
