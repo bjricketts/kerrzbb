@@ -26,9 +26,19 @@
 //! pi t)/2 on each panel, which makes a square-root kink at either end smooth.
 //! `kernelRings` sums G over rings at given radii with given weights (rings
 //! at Gauss-Legendre radii).
+//!
+//! Threads: a `ChebRings` is read-only once built, and every function taking
+//! `*const ChebRings` may run on it concurrently; a `Ring` is scratch for one
+//! thread. The kernels split their work over threads that each own a `Ring`
+//! and a buffer allocated before the threads start, so no thread allocates,
+//! and each writes only its own entries of the result. Every level (panels)
+//! or ring (rings at given radii) is computed from the same state whichever
+//! thread takes it, and sums run in a fixed order, so the kernels are
+//! bitwise independent of the number of threads.
 
 const std = @import("std");
 const quadrature = @import("quadrature.zig");
+const parallel = @import("parallel.zig");
 
 const two_pi = 2.0 * std.math.pi;
 
@@ -666,13 +676,19 @@ fn unwrap(phi: f64, prev: ?f64) f64 {
 // ---------------------------------------------------------------------------
 // Kink radii and the radial integral
 
-/// Append to `out` the radii in (r_in, r_out), ascending, where `level`
-/// equals g_min or g_max of the interpolated ring: sign changes of the
-/// interpolated extremal curves on their scan, a root of the interpolant by
-/// bisection, then Newton steps on the extremal value of the ring itself
-/// with the interpolant's slope.
-pub fn kinkRadii(allocator: std.mem.Allocator, cr: *const ChebRings, ring: *Ring, level: f64, out: *std.ArrayList(f64)) Error!void {
-    const start = out.items.len;
+/// The most kink radii `kinkRadii` can return for one level.
+pub fn maxKinks(cr: *const ChebRings) usize {
+    return 2 * (cr.scan_t.len - 1);
+}
+
+/// The radii in (r_in, r_out), ascending, where `level` equals g_min or
+/// g_max of the interpolated ring, written to the start of `out` (at least
+/// `maxKinks(cr)` long): sign changes of the interpolated extremal curves on
+/// their scan, a root of the interpolant by regula falsi, then Newton steps
+/// on the extremal value of the ring itself with the interpolant's slope.
+pub fn kinkRadii(cr: *const ChebRings, ring: *Ring, level: f64, out: []f64) []f64 {
+    std.debug.assert(out.len >= maxKinks(cr));
+    var n: usize = 0;
     for ([_][]const f64{ cr.scan_min, cr.scan_max }, [_][]const f64{ cr.gmin, cr.gmax }, 0..) |scan, nodes, which| {
         for (0..scan.len - 1) |i| {
             const f0 = scan[i] - level;
@@ -680,10 +696,13 @@ pub fn kinkRadii(allocator: std.mem.Allocator, cr: *const ChebRings, ring: *Ring
             if ((f0 > 0) == (f1 > 0)) continue;
             const t = refineKink(cr, ring, nodes, which == 1, level, cr.scan_t[i], cr.scan_t[i + 1], f0);
             const r = cr.radius(t);
-            if (r > cr.r_in * (1 + 1e-12) and r < cr.r_out * (1 - 1e-12)) try out.append(allocator, r);
+            if (!(r > cr.r_in * (1 + 1e-12) and r < cr.r_out * (1 - 1e-12))) continue;
+            out[n] = r;
+            n += 1;
         }
     }
-    std.mem.sort(f64, out.items[start..], {}, std.sort.asc(f64));
+    std.mem.sort(f64, out[0..n], {}, std.sort.asc(f64));
+    return out[0..n];
 }
 
 fn refineKink(cr: *const ChebRings, ring: *Ring, nodes: []const f64, is_max: bool, level: f64, lo0: f64, hi0: f64, f_lo: f64) f64 {
@@ -757,29 +776,103 @@ const PanelRule = struct {
     }
 };
 
+/// A `Ring` alone on its cache lines, so that threads updating their own
+/// rings do not contend for the same line.
+const Slot = struct {
+    ring: Ring align(std.atomic.cache_line),
+};
+
+/// One `Ring` per worker, allocated on the calling thread.
+const Slots = struct {
+    slots: []Slot,
+
+    fn init(allocator: std.mem.Allocator, count: usize, h: usize, l: usize, n: usize) Error!Slots {
+        const slots = try allocator.alloc(Slot, count);
+        errdefer allocator.free(slots);
+        var made: usize = 0;
+        errdefer for (slots[0..made]) |*s| s.ring.deinit(allocator);
+        for (slots) |*s| {
+            s.* = .{ .ring = try Ring.initSized(allocator, h, l, n) };
+            made += 1;
+        }
+        return .{ .slots = slots };
+    }
+
+    fn deinit(self: *Slots, allocator: std.mem.Allocator) void {
+        for (self.slots) |*s| s.ring.deinit(allocator);
+        allocator.free(self.slots);
+    }
+};
+
+/// The number of threads the kernels use for `n_threads` (0: one per CPU).
+pub fn threadCount(n_threads: usize) usize {
+    return parallel.resolve(n_threads);
+}
+
+/// Workers for `count` items on `n_threads` threads (0: one per CPU).
+fn workerCount(n_threads: usize, count: usize) usize {
+    return @max(1, @min(threadCount(n_threads), count));
+}
+
+/// Run `Ctx.work(ctx, k)` for each worker k on its own thread. Worker k of
+/// n takes items k, k + n, ..., which spreads uneven items over workers.
+fn runWorkers(n_workers: usize, ctx: anytype) void {
+    const Ctx = @TypeOf(ctx);
+    const Run = struct {
+        fn run(c: Ctx, start: usize, end: usize) error{}!void {
+            for (start..end) |k| c.work(k);
+        }
+    };
+    parallel.forRange(error{}, n_workers, n_workers, ctx, Run.run) catch |e| switch (e) {};
+}
+
 /// int G_l(r) dr from r_in to r_out for each level l into `out`, on panels
-/// split at the level's kink radii with n Gauss nodes per panel. On a panel
-/// where the level is below g_min or above g_max (checked at its middle),
-/// G is 0 or int W dphi, which needs no ring.
-pub fn kernelPanels(allocator: std.mem.Allocator, cr: *const ChebRings, levels: []const f64, n: usize, out: []f64) Error!void {
+/// split at the level's kink radii with n Gauss nodes per panel, on up to
+/// `n_threads` threads (0: one per CPU). On a panel where the level is below
+/// g_min or above g_max (checked at its middle), G is 0 or int W dphi, which
+/// needs no ring.
+pub fn kernelPanels(allocator: std.mem.Allocator, cr: *const ChebRings, levels: []const f64, n: usize, n_threads: usize, out: []f64) Error!void {
     std.debug.assert(levels.len == out.len);
+    if (levels.len == 0) return;
     var rule = try PanelRule.init(allocator, n);
     defer rule.deinit(allocator);
-    var ring = try Ring.init(allocator, cr);
-    defer ring.deinit(allocator);
-    var breaks: std.ArrayList(f64) = .empty;
-    defer breaks.deinit(allocator);
-    for (levels, out) |level, *o| {
-        breaks.clearRetainingCapacity();
-        try breaks.append(allocator, cr.r_in);
-        try kinkRadii(allocator, cr, &ring, level, &breaks);
-        try breaks.append(allocator, cr.r_out);
-        var acc: f64 = 0;
-        for (breaks.items[0 .. breaks.items.len - 1], breaks.items[1..]) |a, b| {
-            acc += panel(cr, &ring, rule, level, a, b);
+    const n_workers = workerCount(n_threads, levels.len);
+    var slots = try Slots.init(allocator, n_workers, cr.nf, cr.scan_len, cr.n);
+    defer slots.deinit(allocator);
+    const stride = maxKinks(cr) + 2;
+    const breaks = try allocator.alloc(f64, n_workers * stride);
+    defer allocator.free(breaks);
+    runWorkers(n_workers, PanelWork{ .cr = cr, .rule = rule, .levels = levels, .out = out, .slots = slots.slots, .breaks = breaks, .stride = stride });
+}
+
+const PanelWork = struct {
+    cr: *const ChebRings,
+    rule: PanelRule,
+    levels: []const f64,
+    out: []f64,
+    slots: []Slot,
+    breaks: []f64,
+    stride: usize,
+
+    fn work(self: PanelWork, k: usize) void {
+        const ring = &self.slots[k].ring;
+        const brk = self.breaks[k * self.stride ..][0..self.stride];
+        var j = k;
+        while (j < self.levels.len) : (j += self.slots.len) {
+            self.out[j] = levelKernel(self.cr, ring, self.rule, self.levels[j], brk);
         }
-        o.* = acc;
     }
+};
+
+/// int G_l(r) dr for one level, with `brk` as room for the panel ends.
+fn levelKernel(cr: *const ChebRings, ring: *Ring, rule: PanelRule, level: f64, brk: []f64) f64 {
+    brk[0] = cr.r_in;
+    const kinks = kinkRadii(cr, ring, level, brk[1 .. brk.len - 1]);
+    brk[kinks.len + 1] = cr.r_out;
+    const ends = brk[0 .. kinks.len + 2];
+    var acc: f64 = 0;
+    for (ends[0 .. ends.len - 1], ends[1..]) |a, b| acc += panel(cr, ring, rule, level, a, b);
+    return acc;
 }
 
 fn panel(cr: *const ChebRings, ring: *Ring, rule: PanelRule, level: f64, a: f64, b: f64) f64 {
@@ -803,28 +896,54 @@ fn panel(cr: *const ChebRings, ring: *Ring, rule: PanelRule, level: f64, a: f64,
 
 /// sum_k weights_k G(radius_k; l) for each level l into `out`, for rings
 /// given directly by their samples (row-major, weights.len rows of M samples
-/// of g and of W), such as rings at Gauss-Legendre radii with weights dr.
-pub fn kernelRings(allocator: std.mem.Allocator, g: []const f64, w: []const f64, weights: []const f64, levels: []const f64, out: []f64) Error!void {
+/// of g and of W), such as rings at Gauss-Legendre radii with weights dr, on
+/// up to `n_threads` threads (0: one per CPU). The threads fill G per ring
+/// and level; the sums over rings then run in ring order.
+pub fn kernelRings(allocator: std.mem.Allocator, g: []const f64, w: []const f64, weights: []const f64, levels: []const f64, n_threads: usize, out: []f64) Error!void {
     std.debug.assert(levels.len == out.len);
     const n = weights.len;
     if (n == 0 or g.len != w.len or g.len % n != 0 or g.len / n < 4) return error.TooFewSamples;
     const m = g.len / n;
-    const h = m / 2 + 1;
     var tr = try Transform.init(allocator, m);
     defer tr.deinit(allocator);
-    var ring = try Ring.initSized(allocator, h, scan_factor * m, 1);
-    defer ring.deinit(allocator);
+    const n_workers = workerCount(n_threads, n);
+    var slots = try Slots.init(allocator, n_workers, m / 2 + 1, scan_factor * m, 1);
+    defer slots.deinit(allocator);
+    const rows = try allocator.alloc(f64, n * levels.len);
+    defer allocator.free(rows);
+    runWorkers(n_workers, RingWork{ .tr = &tr, .g = g, .w = w, .m = m, .levels = levels, .rows = rows, .slots = slots.slots });
     @memset(out, 0);
     for (weights, 0..) |wt, k| {
-        tr.coefficients(g[m * k ..][0..m], ring.g_cos, ring.g_sin);
-        tr.coefficients(w[m * k ..][0..m], ring.w_cos, ring.w_sin);
-        tr.derivative(ring.g_cos, ring.g_sin, ring.deriv);
-        ring.findExtrema();
-        ring.antiderivativeAtExtrema();
-        ring.forgetCrossings();
-        for (levels, out) |level, *o| o.* += wt * ring.cumulative(level);
+        for (out, rows[k * levels.len ..][0..levels.len]) |*o, value| o.* += wt * value;
     }
 }
+
+const RingWork = struct {
+    tr: *const Transform,
+    g: []const f64,
+    w: []const f64,
+    m: usize,
+    levels: []const f64,
+    rows: []f64,
+    slots: []Slot,
+
+    fn work(self: RingWork, k: usize) void {
+        const ring = &self.slots[k].ring;
+        const m = self.m;
+        const n_rings = self.g.len / m;
+        var i = k;
+        while (i < n_rings) : (i += self.slots.len) {
+            self.tr.coefficients(self.g[m * i ..][0..m], ring.g_cos, ring.g_sin);
+            self.tr.coefficients(self.w[m * i ..][0..m], ring.w_cos, ring.w_sin);
+            self.tr.derivative(ring.g_cos, ring.g_sin, ring.deriv);
+            ring.findExtrema();
+            ring.antiderivativeAtExtrema();
+            ring.forgetCrossings();
+            const row = self.rows[i * self.levels.len ..][0..self.levels.len];
+            for (self.levels, row) |level, *v| v.* = ring.cumulative(level);
+        }
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -943,17 +1062,16 @@ test "kink radii are where the level meets the extremal curves" {
     defer cr.deinit(testing.allocator);
     var ring = try Ring.init(testing.allocator, &cr);
     defer ring.deinit(testing.allocator);
-    var kinks: std.ArrayList(f64) = .empty;
-    defer kinks.deinit(testing.allocator);
+    const buf = try testing.allocator.alloc(f64, maxKinks(&cr));
+    defer testing.allocator.free(buf);
     // g0 / (1 + beta) = l and g0 / (1 - beta) = l are linear in t; at these
     // levels one of them is inside the disc.
-    try kinkRadii(testing.allocator, &cr, &ring, 0.65, &kinks);
-    try testing.expectEqual(@as(usize, 1), kinks.items.len);
-    try testing.expectApproxEqRel(cr.radius((1.4 * 0.65 - 0.8) / (0.2 - 0.1 * 0.65)), kinks.items[0], 1e-12);
-    kinks.clearRetainingCapacity();
-    try kinkRadii(testing.allocator, &cr, &ring, 1.0, &kinks);
-    try testing.expectEqual(@as(usize, 1), kinks.items.len);
-    try testing.expectApproxEqRel(cr.radius((0.6 - 0.8) / (0.2 + 0.1)), kinks.items[0], 1e-12);
+    const lo = kinkRadii(&cr, &ring, 0.65, buf);
+    try testing.expectEqual(@as(usize, 1), lo.len);
+    try testing.expectApproxEqRel(cr.radius((1.4 * 0.65 - 0.8) / (0.2 - 0.1 * 0.65)), lo[0], 1e-12);
+    const hi = kinkRadii(&cr, &ring, 1.0, buf);
+    try testing.expectEqual(@as(usize, 1), hi.len);
+    try testing.expectApproxEqRel(cr.radius((0.6 - 0.8) / (0.2 + 0.1)), hi[0], 1e-12);
 }
 
 /// int G dr for the analytic rings, split at the analytic kinks, with
@@ -983,7 +1101,7 @@ test "the radial kernel matches the analytic kernel" {
     defer cr.deinit(testing.allocator);
     const levels = [_]f64{ 0.45, 0.55, 0.65, 0.8, 0.95, 1.2, 1.5, 1.9 };
     var out: [levels.len]f64 = @splat(0);
-    try kernelPanels(testing.allocator, &cr, &levels, 32, &out);
+    try kernelPanels(testing.allocator, &cr, &levels, 32, 1, &out);
     for (levels, out) |level, k| {
         try testing.expectApproxEqRel(analyticKernel(&cr, level), k, 1e-11);
     }
@@ -1005,11 +1123,44 @@ test "rings given by their samples bin like interpolated ones at the nodes" {
     }
     const levels = [_]f64{ 0.5, 0.7, 0.9, 1.3 };
     var out: [levels.len]f64 = @splat(0);
-    try kernelRings(testing.allocator, &g, &w, &weights, &levels, &out);
+    try kernelRings(testing.allocator, &g, &w, &weights, &levels, 1, &out);
     for (levels, out) |level, k| {
         var want: f64 = 0;
         for (radii, weights) |r, wt| want += wt * Analytic.measure(cr.coordinate(r), level);
         try testing.expectApproxEqAbs(want, k, 1e-12);
+    }
+}
+
+test "the kernels are bitwise independent of the number of threads" {
+    var cr = try Analytic.build(testing.allocator);
+    defer cr.deinit(testing.allocator);
+    var levels: [53]f64 = @splat(0);
+    for (&levels, 0..) |*l, j| l.* = 0.4 + 1.6 * @as(f64, @floatFromInt(j)) / @as(f64, levels.len - 1);
+    var serial: [levels.len]f64 = @splat(0);
+    var threaded: [levels.len]f64 = @splat(0);
+    try kernelPanels(testing.allocator, &cr, &levels, 16, 1, &serial);
+    for ([_]usize{ 2, 3, 8, 64 }) |n_threads| {
+        try kernelPanels(testing.allocator, &cr, &levels, 16, n_threads, &threaded);
+        try testing.expectEqualSlices(f64, &serial, &threaded);
+    }
+    // The node rings as rings given by their samples.
+    const nodes = Analytic.n * Analytic.m;
+    var g: [nodes]f64 = @splat(0);
+    var w: [nodes]f64 = @splat(0);
+    var weights: [Analytic.n]f64 = @splat(0);
+    for (0..Analytic.n) |k| {
+        const t = cr.t[k];
+        weights[k] = 1 + t * t;
+        for (0..Analytic.m) |j| {
+            const phi = two_pi * @as(f64, @floatFromInt(j)) / Analytic.m;
+            g[Analytic.m * k + j] = Analytic.g0(t) / (1 - Analytic.beta(t) * @sin(phi));
+            w[Analytic.m * k + j] = 1 + 0.3 * @cos(phi) * t;
+        }
+    }
+    try kernelRings(testing.allocator, &g, &w, &weights, &levels, 1, &serial);
+    for ([_]usize{ 2, 3, 8, 64 }) |n_threads| {
+        try kernelRings(testing.allocator, &g, &w, &weights, &levels, n_threads, &threaded);
+        try testing.expectEqualSlices(f64, &serial, &threaded);
     }
 }
 

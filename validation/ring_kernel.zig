@@ -16,7 +16,9 @@
 //! the rings at Gauss-Legendre radii (sum of weight x G per ring), timed the
 //! same way. Options:
 //! `--q Q` (emissivity index, default 3) and `--bins N` (default 120), which
-//! must match stage 2's.
+//! must match stage 2's, and `--threads N` (default 0, one per CPU): each
+//! kernel is also timed on N threads, and must equal the one-thread kernel
+//! bit for bit. `--threads 1` times one thread only.
 
 const std = @import("std");
 const rings = @import("rings");
@@ -29,11 +31,12 @@ const Options = struct {
     out_dir: []const u8,
     q: f64 = 3,
     bins: usize = 120,
+    threads: usize = 0,
 };
 
 fn parseArgs(args: []const []const u8) !Options {
     if (args.len < 2) {
-        std.debug.print("usage: ring-kernel OUT_DIR [--q Q] [--bins N]\n", .{});
+        std.debug.print("usage: ring-kernel OUT_DIR [--q Q] [--bins N] [--threads N]\n", .{});
         return error.Usage;
     }
     var opts: Options = .{ .out_dir = args[1] };
@@ -43,6 +46,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.q = try std.fmt.parseFloat(f64, args[i + 1]);
         } else if (std.mem.eql(u8, args[i], "--bins")) {
             opts.bins = try std.fmt.parseInt(usize, args[i + 1], 10);
+        } else if (std.mem.eql(u8, args[i], "--threads")) {
+            opts.threads = try std.fmt.parseInt(usize, args[i + 1], 10);
         } else return error.Usage;
     }
     return opts;
@@ -111,11 +116,11 @@ const RingSet = struct {
     }
 };
 
-/// The kernel at every level from a ring set, best of `n_reps` timings:
-/// Chebyshev rings (panel_n > 0) built and integrated with panel_n nodes per
-/// panel, or rings at quadrature radii (panel_n = 0) summed with their
-/// weights. The caller owns the kernel.
-fn timedKernel(allocator: std.mem.Allocator, set: RingSet, levels: []const f64, panel_n: usize, n_reps: usize) !struct { kernel: []f64, t: f64 } {
+/// The kernel at every level from a ring set on `n_threads` threads, best of
+/// `n_reps` timings: Chebyshev rings (panel_n > 0) built and integrated with
+/// panel_n nodes per panel, or rings at quadrature radii (panel_n = 0) summed
+/// with their weights. The caller owns the kernel.
+fn timedKernel(allocator: std.mem.Allocator, set: RingSet, levels: []const f64, panel_n: usize, n_threads: usize, n_reps: usize) !struct { kernel: []f64, t: f64 } {
     const kernel = try allocator.alloc(f64, levels.len);
     errdefer allocator.free(kernel);
     if (panel_n == 0 and set.extra.len != set.radii.len) return error.BadRingFile;
@@ -123,11 +128,11 @@ fn timedKernel(allocator: std.mem.Allocator, set: RingSet, levels: []const f64, 
     for (0..n_reps) |_| {
         var timer = try std.time.Timer.start();
         if (panel_n == 0) {
-            try rings.kernelRings(allocator, set.g, set.w, set.extra, levels, kernel);
+            try rings.kernelRings(allocator, set.g, set.w, set.extra, levels, n_threads, kernel);
         } else {
             var cr = try rings.ChebRings.init(allocator, set.radii, set.g, set.w);
             defer cr.deinit(allocator);
-            try rings.kernelPanels(allocator, &cr, levels, panel_n, kernel);
+            try rings.kernelPanels(allocator, &cr, levels, panel_n, n_threads, kernel);
         }
         best = @min(best, @as(f64, @floatFromInt(timer.read())) / 1e9);
     }
@@ -165,8 +170,13 @@ fn stem(name: []const u8) []const u8 {
 fn runKernel(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, entry: std.json.ObjectMap, edges: []const f64, opts: Options, n: usize, n_reps: usize) !void {
     var set = try RingSet.load(allocator, dir, entry, opts.q);
     defer set.deinit(allocator);
-    const res = try timedKernel(allocator, set, edges, n, n_reps);
+    const res = try timedKernel(allocator, set, edges, n, 1, n_reps);
     defer allocator.free(res.kernel);
+    const threads = rings.threadCount(opts.threads);
+    const par = if (threads > 1) try timedKernel(allocator, set, edges, n, threads, n_reps) else null;
+    defer if (par) |p| allocator.free(p.kernel);
+    if (par) |p| if (!std.mem.eql(f64, p.kernel, res.kernel)) return error.ThreadedKernelDiffers;
+    const par_s = if (par) |p| p.t else res.t;
     const file = entry.get("file").?.string;
     const name = if (n == 0)
         try std.fmt.allocPrint(allocator, "{s}_kernel.f64", .{stem(file)})
@@ -178,8 +188,8 @@ fn runKernel(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, entr
     const incl = number(entry.get("incl").?);
     const nr = number(entry.get("n_radii").?);
     const m = number(entry.get("m").?);
-    try man.entry("{{\"kind\": \"{s}\", \"incl\": {d}, \"n_radii\": {d}, \"m\": {d}, \"panel_n\": {d}, \"post_s\": {e}, \"file\": \"{s}\"}}", .{ kind, incl, nr, m, n, res.t, name });
-    std.debug.print("i {d:4} {s:10} radii {d:3} M {d:4} n {d:3}  kernel {d:9.3} ms\n", .{ incl, kind, nr, m, n, res.t * 1e3 });
+    try man.entry("{{\"kind\": \"{s}\", \"incl\": {d}, \"n_radii\": {d}, \"m\": {d}, \"panel_n\": {d}, \"post_s\": {e}, \"threads\": {d}, \"post_threads_s\": {e}, \"file\": \"{s}\"}}", .{ kind, incl, nr, m, n, res.t, threads, par_s, name });
+    std.debug.print("i {d:4} {s:10} radii {d:3} M {d:4} n {d:3}  kernel {d:9.3} ms, {d} threads {d:9.3} ms\n", .{ incl, kind, nr, m, n, res.t * 1e3, threads, par_s * 1e3 });
 }
 
 fn runInclination(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, entries: []const std.json.Value, ref: std.json.ObjectMap, opts: Options) !void {

@@ -15,7 +15,8 @@ from 48 Chebyshev rings of 256 samples with 48-node panels.
 
 Writes OUT_DIR/results.csv and OUT_DIR/ring_benchmark.png, and prints a table.
 Ray-tracing times and the ring kernels are compiled Zig; the histograms of
-image samples are numpy. With --numpy-rings the ring kernels are also
+image samples are numpy. Times are on one thread; the ring kernels are also
+timed on the threads ring-kernel was given (column "threaded post ms"). With --numpy-rings the ring kernels are also
 computed in numpy (slow), and the numpy reference is checked against the
 Zig one.
 """
@@ -109,10 +110,12 @@ def evaluate(out_dir, entries, kernels, incl, q, n_bins, panel_ns, numpy_rings):
 
     rows = []
 
-    def add(scheme, setting, samples, rays, trace_s, post_s, K):
+    def add(scheme, setting, samples, rays, trace_s, post_s, K, threads=1, post_threads_s=None):
+        post_threads_s = post_s if post_threads_s is None else post_threads_s
         rows.append(dict(incl=incl, scheme=scheme, setting=setting, samples=samples, rays=rays,
                          trace_ms=1e3 * trace_s, post_ms=1e3 * post_s,
-                         total_ms=1e3 * (trace_s + post_s), l1_error=err(K)))
+                         total_ms=1e3 * (trace_s + post_s), threads=threads,
+                         post_threads_ms=1e3 * post_threads_s, l1_error=err(K)))
 
     for e in es:
         kind = e["kind"]
@@ -129,7 +132,7 @@ def evaluate(out_dir, entries, kernels, incl, q, n_bins, panel_ns, numpy_rings):
                 if k["kind"] == "ring_gauss" and (k["n_radii"], k["m"]) == (e["n_radii"], e["m"]):
                     G = np.fromfile(out_dir / k["file"], dtype="<f8")
                     add("rings, Gauss in log r", setting, e["samples"], e["samples"], e["trace_s"],
-                        k["post_s"], np.diff(G))
+                        k["post_s"], np.diff(G), k.get("threads", 1), k.get("post_threads_s"))
             if ks and not numpy_rings:
                 continue
             radii_g, wr, g, W = ring_arrays(out_dir, e, q)
@@ -142,7 +145,8 @@ def evaluate(out_dir, entries, kernels, incl, q, n_bins, panel_ns, numpy_rings):
                 if k["kind"] == "ring_cheb" and (k["n_radii"], k["m"]) == (e["n_radii"], e["m"]):
                     G = np.fromfile(out_dir / k["file"], dtype="<f8")
                     add("rings, Chebyshev + split panels", f"{setting}, n={k['panel_n']}",
-                        e["samples"], e["samples"], e["trace_s"], k["post_s"], np.diff(G))
+                        e["samples"], e["samples"], e["trace_s"], k["post_s"], np.diff(G),
+                        k.get("threads", 1), k.get("post_threads_s"))
             if ks and not numpy_rings:
                 continue
             radii_c, _, g, W = ring_arrays(out_dir, e, q)
@@ -164,10 +168,12 @@ def print_table(rows, prim, d2):
               f"one ring sample (contour + ray) {prim['ring_sample_s']*1e6:.3f} us")
     if d2:
         print(f"boundary-fitted 128x96 with d/da, d/di: {d2['trace_s']*1e3:.2f} ms")
-    print(f"{'scheme':42s} {'setting':24s} {'rays':>9s} {'trace ms':>10s} {'post ms':>10s} {'total ms':>10s} {'L1 error':>9s}")
+    print(f"{'scheme':42s} {'setting':24s} {'rays':>9s} {'trace ms':>10s} {'post ms':>10s} "
+          f"{'total ms':>10s} {'threaded post ms':>18s} {'L1 error':>9s}")
     for r in sorted(rows, key=lambda r: (r["scheme"], r["total_ms"])):
+        threaded = f"{r['post_threads_ms']:10.2f} ({r['threads']:2d})" if r["threads"] > 1 else ""
         print(f"{r['scheme']:42s} {r['setting']:24s} {r['rays']:9d} {r['trace_ms']:10.2f} "
-              f"{r['post_ms']:10.2f} {r['total_ms']:10.2f} {r['l1_error']:9.1e}")
+              f"{r['post_ms']:10.2f} {r['total_ms']:10.2f} {threaded:>18s} {r['l1_error']:9.1e}")
 
 
 def plot(all_rows, path):
