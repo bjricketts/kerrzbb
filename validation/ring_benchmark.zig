@@ -258,7 +258,7 @@ fn benchPrimitives(c: Case) !void {
         }
         bestr = @min(bestr, seconds(timer.read()));
     }
-    const per_ring_sample = bestr / (10.0 * ring.len);
+    const per_ring_sample = bestr / (10.0 * @as(f64, @floatFromInt(ring.len)));
     try c.man.entry("{{\"kind\": \"primitives\", \"incl\": {d}, \"ray_s\": {e}, \"ray_d2_s\": {e}, \"ring_sample_s\": {e}, \"checksum\": {e}}}", .{ c.incl_deg, best0 / nf, best2 / nf, per_ring_sample, sink });
     std.debug.print("one ray {d:.3} us; with d/da, d/di {d:.3} us; one ring sample (contour + ray) {d:.3} us\n", .{ best0 / nf * 1e6, best2 / nf * 1e6, per_ring_sample * 1e6 });
 }
