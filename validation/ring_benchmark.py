@@ -13,7 +13,9 @@ isotropic, log-spaced bins in g), times that post-processing (numpy, one
 thread), and measures the L1 error of every scheme against a reference built
 from 48 Chebyshev rings of 256 samples with 48-node panels.
 
-Writes OUT_DIR/results.csv and OUT_DIR/ring_benchmark.png, and prints a table.
+Writes OUT_DIR/results.csv, OUT_DIR/ring_benchmark.png (error against time
+for every scheme and sampling) and OUT_DIR/ring_convergence.png (error of
+the Chebyshev rings against their sampling), and prints a table.
 Ray-tracing times and the ring kernels are compiled Zig; the histograms of
 image samples are numpy. Times are on one thread; the ring kernels are also
 timed on the threads ring-kernel was given (column "threaded post ms", and
@@ -27,6 +29,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -179,50 +182,203 @@ def print_table(rows, prim, d2):
               f"{r['post_ms']:10.2f} {r['total_ms']:10.2f} {threaded:>18s} {r['l1_error']:9.1e}")
 
 
+HISTOGRAMS = {
+    "pixel grid + histogram": ("#f47230", "s"),
+    "boundary-fitted + histogram": ("#257de0", "o"),
+}
+# Ring schemes: one hue each, shaded light to dark for M = 32, 64, 128.
+RINGS = {
+    "rings, Gauss in log r": (("#f7cf6e", "#cc8400", "#744a00"), "D"),
+    "rings, Chebyshev + split panels": (("#7fd8c2", "#00a585", "#005e4c"), "^"),
+    "rings, Gauss in log r (numpy)": (("#d5d8dc", "#9aa0a6", "#5f6368"), "d"),
+    "rings, Chebyshev + split panels (numpy)": (("#d5d8dc", "#9aa0a6", "#5f6368"), "v"),
+}
+INK = "#3c4043"
+
+
+def sampling(row):
+    """The sampling of a row as numbers: (n_theta, n_rho) for the image
+    schemes, (n_radii, M) for Gauss rings, (Nc, M, n) for Chebyshev rings."""
+    return tuple(int(v) for v in re.findall(r"\d+", row["setting"]))
+
+
+def shade(ramp, m):
+    return ramp[{32: 0, 64: 1, 128: 2}.get(m, 1)]
+
+
+def finite(y):
+    return max(y, 1e-16)
+
+
+def draw_histograms(ax, rows, key):
+    for scheme, (c, mk) in HISTOGRAMS.items():
+        rs = sorted((r for r in rows if r["scheme"] == scheme), key=lambda r: r["samples"])
+        if rs:
+            ax.plot([r[key] for r in rs], [finite(r["l1_error"]) for r in rs], marker=mk, color=c, lw=0.8, ms=5)
+
+
+def draw_rings(ax, rows, key):
+    """Each ring scheme as one line per M through increasing radial
+    resolution (Gauss radii, or Nc at the most panel nodes), with the
+    Chebyshev rings at fewer panel nodes as small open markers. Returns the
+    points to label with Nc: those of the Chebyshev line of the largest M."""
+    labels = []
+    for scheme, (ramp, mk) in RINGS.items():
+        rs = [r for r in rows if r["scheme"] == scheme]
+        if not rs:
+            continue
+        cheb = "Chebyshev" in scheme
+        ms = sorted({sampling(r)[1] for r in rs})
+        n_top = max(sampling(r)[2] for r in rs) if cheb else None
+        for m in ms:
+            c = shade(ramp, m)
+            line = sorted((r for r in rs if sampling(r)[1] == m and (not cheb or sampling(r)[2] == n_top)),
+                          key=lambda r: sampling(r)[0])
+            pts = [(r[key], finite(r["l1_error"])) for r in line]
+            ax.plot(*zip(*pts), marker=mk, color=c, mec=ramp[2], mew=0.6, lw=0.8, ms=5)
+            if not cheb:
+                continue
+            rest = [r for r in rs if sampling(r)[1] == m and sampling(r)[2] != n_top]
+            ax.plot([r[key] for r in rest], [finite(r["l1_error"]) for r in rest], marker=mk,
+                    ls="none", mfc="none", mec=c, mew=0.7, ms=3.5)
+            if m == ms[-1] and "numpy" not in scheme:
+                labels += [(p, f"Nc={sampling(r)[0]}" if k == 0 else str(sampling(r)[0]))
+                           for k, (p, r) in enumerate(zip(pts, line))]
+    return labels
+
+
+def place_labels(ax, labels):
+    """Write labels right of their points once the axes are final, skipping
+    any within 12 px of a label already placed."""
+    ax.autoscale_view()
+    placed = []
+    for (x, y), text in labels:
+        here = ax.transData.transform((x, y))
+        if any(np.hypot(*(here - q)) < 12 for q in placed):
+            continue
+        placed.append(here)
+        ax.annotate(text, (x, y), xytext=(5, -1), textcoords="offset points", fontsize=6.5, color=INK,
+                    va="center")
+
+
+def span(rows, scheme, fmt):
+    ss = sorted({sampling(r) for r in rows if r["scheme"] == scheme})
+    return f"{fmt(ss[0])} to {fmt(ss[-1])}" if ss else ""
+
+
+def legend_handles(all_rows):
+    from matplotlib.lines import Line2D
+    present = {r["scheme"] for r in all_rows}
+    hs = []
+    grid = "{0[0]}\u00d7{0[1]}".format
+    for scheme, (c, mk) in HISTOGRAMS.items():
+        if scheme in present:
+            hs.append(Line2D([], [], marker=mk, color=c, lw=0.8, ms=5,
+                             label=f"{scheme}, image grid {span(all_rows, scheme, grid)}"))
+    for scheme, (ramp, mk) in RINGS.items():
+        rs = [r for r in all_rows if r["scheme"] == scheme]
+        cheb = "Chebyshev" in scheme
+        for m in sorted({sampling(r)[1] for r in rs}):
+            radii = sorted({sampling(r)[0] for r in rs if sampling(r)[1] == m})
+            what = f"Nc = {radii[0]} to {radii[-1]} radii" if cheb else f"{radii[0]} to {radii[-1]} radii"
+            hs.append(Line2D([], [], marker=mk, color=shade(ramp, m), mec=ramp[2], mew=0.6, lw=0.8, ms=5,
+                             label=f"{scheme}, M = {m}, {what}"))
+    cheb = [r for r in all_rows if r["scheme"] == "rings, Chebyshev + split panels"]
+    if cheb:
+        ns = sorted({sampling(r)[2] for r in cheb})
+        hs.append(Line2D([], [], marker="^", ls="none", mfc="none", mec=INK, mew=0.7, ms=3.5,
+                         label=f"Chebyshev rings, n = {', '.join(map(str, ns[:-1]))} nodes per panel "
+                               f"(lines: n = {ns[-1]})"))
+    return hs
+
+
 def plot(all_rows, path):
+    """Error against time for every scheme and sampling: lines join each
+    scheme's samplings from coarse (left) to fine (right), with their range
+    in the legend; shades of a ring scheme's colour are the samples per ring
+    M, and the top row labels the Chebyshev points with Nc."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    style = {
-        "pixel grid + histogram": ("#f47230", "s"),
-        "boundary-fitted + histogram": ("#257de0", "o"),
-        "rings, Gauss in log r": ("#f2a600", "D"),
-        "rings, Gauss in log r (numpy)": ("#b0b4b8", "d"),
-        "rings, Chebyshev + split panels": ("#00b894", "^"),
-        "rings, Chebyshev + split panels (numpy)": ("#7a8288", "v"),
-    }
     incls = sorted({r["incl"] for r in all_rows})
     threads = max(r["threads"] for r in all_rows)
     panels = [("trace_ms", "ray tracing (Zig) [ms]"), ("total_ms", "tracing + post-processing [ms]")]
     if threads > 1:
         panels.append(("total_threads_ms", f"tracing + post-processing, {threads} threads [ms]"))
-    fig, axes = plt.subplots(len(panels), len(incls), figsize=(3.4 * len(incls), 3.0 * len(panels) + 0.5),
+    fig, axes = plt.subplots(len(panels), len(incls), figsize=(4.2 * len(incls), 3.4 * len(panels) + 1.0),
                              squeeze=False)
     for col, incl in enumerate(incls):
         rows = [r for r in all_rows if r["incl"] == incl]
         for row, (key, label) in enumerate(panels):
             ax = axes[row, col]
-            for scheme, (c, mk) in style.items():
-                pts = sorted((r[key], r["l1_error"]) for r in rows if r["scheme"] == scheme)
-                if pts:
-                    x, y = zip(*pts)
-                    ax.loglog(x, np.maximum(y, 1e-16), marker=mk, color=c, ls="none", ms=5, label=scheme)
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+            draw_histograms(ax, rows, key)
+            labels = draw_rings(ax, rows, key)
             ax.set_xlabel(label)
             ax.grid(True, color="#e5e5e5", lw=0.6)
             ax.text(0.97, 0.97, f"$i={incl:g}^\\circ$", transform=ax.transAxes, ha="right", va="top")
             if col == 0:
                 ax.set_ylabel("L1 error of binned line")
+            # Nc in the top row; the lines carry it down the column.
+            if row == 0:
+                top_labels = labels
         # The post-processing rows share an x range, so the threaded gain shows.
         totals = axes[1:, col]
         lo = min(a.get_xlim()[0] for a in totals)
         hi = max(a.get_xlim()[1] for a in totals)
         for a in totals:
             a.set_xlim(lo, hi)
-    handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, fontsize=8, frameon=False, loc="lower center", ncol=min(len(labels), 4))
-    fig.tight_layout(rect=(0, 0.05, 1, 1))
+        place_labels(axes[0, col], top_labels)
+    handles = legend_handles(all_rows)
+    fig.legend(handles=handles, fontsize=7.5, frameon=False, loc="lower center", ncol=2)
+    fig.tight_layout(rect=(0, 0.09, 1, 1))
     fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
+def plot_convergence(all_rows, path):
+    """L1 error of the Chebyshev rings against the number Nc of radii, per
+    inclination: one shade per M, one line style per n."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    scheme = "rings, Chebyshev + split panels"
+    rs = [r for r in all_rows if r["scheme"] == scheme]
+    if not rs:
+        return
+    ramp, mk = RINGS[scheme]
+    incls = sorted({r["incl"] for r in rs})
+    ms = sorted({sampling(r)[1] for r in rs})
+    ns = sorted({sampling(r)[2] for r in rs})
+    # Solid for the most panel nodes, as in the main plot's lines.
+    base = [":", "-.", "--", "-"]
+    styles = {n: base[max(0, len(base) - len(ns) + k)] for k, n in enumerate(ns)}
+    fig, axes = plt.subplots(1, len(incls), figsize=(4.2 * len(incls), 3.6), squeeze=False)
+    for ax, incl in zip(axes[0], incls):
+        for m in ms:
+            for n in ns:
+                line = sorted((r for r in rs if r["incl"] == incl and sampling(r)[1:] == (m, n)),
+                              key=lambda r: sampling(r)[0])
+                if line:
+                    ax.semilogy([sampling(r)[0] for r in line], [max(r["l1_error"], 1e-16) for r in line],
+                                ls=styles[n], marker=mk, color=shade(ramp, m), mec=ramp[2], mew=0.6, ms=4, lw=1)
+        nc = sorted({sampling(r)[0] for r in rs})
+        ax.set_xticks(nc)
+        ax.set_xlabel("Chebyshev radii $N_c$")
+        ax.grid(True, color="#e5e5e5", lw=0.6)
+        ax.text(0.97, 0.97, f"$i={incl:g}^\\circ$", transform=ax.transAxes, ha="right", va="top")
+    axes[0, 0].set_ylabel("L1 error of binned line")
+    hs = [Line2D([], [], marker=mk, color=shade(ramp, m), mec=ramp[2], mew=0.6, ms=4, label=f"M = {m}")
+          for m in ms]
+    hs += [Line2D([], [], color=INK, ls=styles[n], lw=1, label=f"n = {n} nodes per panel") for n in ns]
+    fig.legend(handles=hs, fontsize=8, frameon=False, loc="lower center", ncol=len(hs))
+    fig.tight_layout(rect=(0, 0.1, 1, 1))
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
 
 
 def main():
@@ -254,7 +410,9 @@ def main():
         wr.writeheader()
         wr.writerows(all_rows)
     plot(all_rows, args.out_dir / "ring_benchmark.png")
-    print(f"\nwrote {args.out_dir / 'results.csv'} and {args.out_dir / 'ring_benchmark.png'}")
+    plot_convergence(all_rows, args.out_dir / "ring_convergence.png")
+    print(f"\nwrote {args.out_dir / 'results.csv'}, {args.out_dir / 'ring_benchmark.png'} and "
+          f"{args.out_dir / 'ring_convergence.png'}")
 
 
 if __name__ == "__main__":
