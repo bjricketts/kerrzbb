@@ -16,7 +16,9 @@ from 48 Chebyshev rings of 256 samples with 48-node panels.
 Writes OUT_DIR/results.csv and OUT_DIR/ring_benchmark.png, and prints a table.
 Ray-tracing times and the ring kernels are compiled Zig; the histograms of
 image samples are numpy. Times are on one thread; the ring kernels are also
-timed on the threads ring-kernel was given (column "threaded post ms"). With --numpy-rings the ring kernels are also
+timed on the threads ring-kernel was given (column "threaded post ms", and
+the plot's third row, in which tracing and the histograms stay on one
+thread). With --numpy-rings the ring kernels are also
 computed in numpy (slow), and the numpy reference is checked against the
 Zig one.
 """
@@ -115,7 +117,8 @@ def evaluate(out_dir, entries, kernels, incl, q, n_bins, panel_ns, numpy_rings):
         rows.append(dict(incl=incl, scheme=scheme, setting=setting, samples=samples, rays=rays,
                          trace_ms=1e3 * trace_s, post_ms=1e3 * post_s,
                          total_ms=1e3 * (trace_s + post_s), threads=threads,
-                         post_threads_ms=1e3 * post_threads_s, l1_error=err(K)))
+                         post_threads_ms=1e3 * post_threads_s,
+                         total_threads_ms=1e3 * (trace_s + post_threads_s), l1_error=err(K)))
 
     for e in es:
         kind = e["kind"]
@@ -190,11 +193,15 @@ def plot(all_rows, path):
         "rings, Chebyshev + split panels (numpy)": ("#7a8288", "v"),
     }
     incls = sorted({r["incl"] for r in all_rows})
-    fig, axes = plt.subplots(2, len(incls), figsize=(3.4 * len(incls), 6.2), squeeze=False)
+    threads = max(r["threads"] for r in all_rows)
+    panels = [("trace_ms", "ray tracing (Zig) [ms]"), ("total_ms", "tracing + post-processing [ms]")]
+    if threads > 1:
+        panels.append(("total_threads_ms", f"tracing + post-processing, {threads} threads [ms]"))
+    fig, axes = plt.subplots(len(panels), len(incls), figsize=(3.4 * len(incls), 3.0 * len(panels) + 0.5),
+                             squeeze=False)
     for col, incl in enumerate(incls):
         rows = [r for r in all_rows if r["incl"] == incl]
-        for row, key, label in ((0, "trace_ms", "ray tracing (Zig) [ms]"),
-                                (1, "total_ms", "tracing + post-processing [ms]")):
+        for row, (key, label) in enumerate(panels):
             ax = axes[row, col]
             for scheme, (c, mk) in style.items():
                 pts = sorted((r[key], r["l1_error"]) for r in rows if r["scheme"] == scheme)
@@ -206,8 +213,15 @@ def plot(all_rows, path):
             ax.text(0.97, 0.97, f"$i={incl:g}^\\circ$", transform=ax.transAxes, ha="right", va="top")
             if col == 0:
                 ax.set_ylabel("L1 error of binned line")
-    axes[0, 0].legend(fontsize=7, frameon=False, loc="lower left")
-    fig.tight_layout()
+        # The post-processing rows share an x range, so the threaded gain shows.
+        totals = axes[1:, col]
+        lo = min(a.get_xlim()[0] for a in totals)
+        hi = max(a.get_xlim()[1] for a in totals)
+        for a in totals:
+            a.set_xlim(lo, hi)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, fontsize=8, frameon=False, loc="lower center", ncol=min(len(labels), 4))
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
     fig.savefig(path, dpi=160)
 
 
