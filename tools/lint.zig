@@ -1,6 +1,7 @@
 //! kerrzbb's style linter: the conventions in src/root.zig, and checks that
 //! follow the Zen of Zig (`zig zen`), that neither the compiler nor `zig fmt`
-//! enforces.
+//! enforces. One rule, `int-float-arithmetic`, instead catches a class of
+//! compile error early, for code that is written where it cannot be built.
 //!
 //!     zig build lint                  lint src/
 //!     zig build lint -- FILE|DIR ...  lint the given files and directories
@@ -32,6 +33,7 @@ pub const Rule = enum {
     fmt,
     catch_unreachable,
     float_equality,
+    int_float_arithmetic,
     long_function,
     deep_nesting,
     alloc_cleanup,
@@ -52,6 +54,7 @@ pub const Rule = enum {
             .fmt => "fmt",
             .catch_unreachable => "catch-unreachable",
             .float_equality => "float-equality",
+            .int_float_arithmetic => "int-float-arithmetic",
             .long_function => "long-function",
             .deep_nesting => "deep-nesting",
             .alloc_cleanup => "alloc-cleanup",
@@ -86,6 +89,12 @@ pub const Rule = enum {
             // Zen: edge cases matter.
             .float_equality => "no `==` or `!=` against a float literal (exact 0 is allowed); compare " ++
                 "with a tolerance or say why exact equality is meant",
+            // Zen: compile errors are better than runtime crashes; seeing them sooner is better still.
+            .int_float_arithmetic => "no arithmetic between a float (literal, std.math constant, " ++
+                "float-typed name or float builtin) and an integer (`.len`, integer-typed name, range " ++
+                "loop index or integer builtin), nor division of a comptime float by an integer " ++
+                "constant: Zig rejects both; convert with @floatFromInt or @as(f64, ...), or write " ++
+                "the constant as a float",
             // Zen: reduce the amount one must remember.
             .long_function => std.fmt.comptimePrint("functions have at most {d} lines of code " ++
                 "(type-returning functions are exempt)", .{max_function_lines}),
@@ -168,14 +177,17 @@ pub fn lintSource(gpa: std.mem.Allocator, source: [:0]const u8, out: *std.ArrayL
         .allows = .empty,
         .tests = .empty,
         .bodies = .empty,
+        .kinds = .empty,
     };
     defer l.out.deinit(gpa);
     defer l.allows.deinit(gpa);
     defer l.tests.deinit(gpa);
     defer l.bodies.deinit(gpa);
+    defer l.kinds.deinit(gpa);
 
     try l.collectTestRanges();
     try l.collectFunctionBodies();
+    try l.collectNumberKinds();
     try l.scanComments();
     try l.scanTokens();
     try l.checkFormat();
@@ -191,6 +203,17 @@ pub fn lintSource(gpa: std.mem.Allocator, source: [:0]const u8, out: *std.ArrayL
         if (!l.allowed(f)) try out.append(gpa, f);
     }
 }
+
+/// What the linter can tell about a number from tokens alone.
+const NumKind = enum { unknown, comptime_int, runtime_int, comptime_float, runtime_float };
+
+/// std.math constants, which are comptime floats.
+const math_float_constants = [_][]const u8{ "pi", "e", "tau", "phi", "sqrt2", "sqrt1_2", "ln2", "ln10", "log2e", "log10e", "two_sqrtpi" };
+
+/// Builtins that return a runtime integer, a comptime integer, or a float.
+const int_builtins = [_][]const u8{ "@intCast", "@intFromFloat", "@intFromEnum", "@intFromBool", "@intFromPtr", "@divTrunc", "@divFloor", "@divExact", "@mod", "@rem", "@truncate", "@popCount", "@clz", "@ctz" };
+const comptime_int_builtins = [_][]const u8{ "@sizeOf", "@bitSizeOf", "@alignOf", "@offsetOf", "@bitOffsetOf" };
+const float_builtins = [_][]const u8{ "@floatFromInt", "@floatCast", "@sqrt", "@sin", "@cos", "@tan", "@exp", "@exp2", "@log", "@log2", "@log10", "@floor", "@ceil", "@trunc", "@round" };
 
 /// A `lint-allow` comment covers its own line, or, when it stands alone on
 /// its line, the next one; `lint-allow-file` (line 0) covers every line.
@@ -210,6 +233,9 @@ const Linter = struct {
     allows: std.ArrayList(Allow),
     tests: std.ArrayList(TokenRange),
     bodies: std.ArrayList(Body),
+    /// The numeric kind of each name declared in the file, where all its
+    /// declarations agree (see `collectNumberKinds`).
+    kinds: std.StringHashMapUnmanaged(NumKind),
 
     /// Test code: test blocks, and test helpers, which follow std.testing
     /// in being named `expect...`.
@@ -354,6 +380,8 @@ const Linter = struct {
                 .keyword_pub => try l.checkPubDoc(i),
                 .keyword_catch => if (!l.inTest(tok)) try l.checkCatchUnreachable(i),
                 .equal_equal, .bang_equal => if (!l.inTest(tok)) try l.checkFloatEquality(i),
+                .asterisk, .slash, .plus, .minus, .percent => if (l.isBinaryOperator(i)) try l.checkIntFloat(i),
+                .asterisk_equal, .slash_equal, .plus_equal, .minus_equal, .percent_equal => try l.checkIntFloat(i),
                 .keyword_else => if (!l.inTest(tok) and i + 1 < l.tags.len and l.tags[i + 1] == .equal_angle_bracket_right) {
                     try l.report(l.starts[i], .else_prong, "`else =>` hides new cases: list them", "");
                 },
@@ -396,6 +424,340 @@ const Linter = struct {
         const t = l.text(@intCast(literal));
         if (std.fmt.parseFloat(f64, t) catch 1 == 0) return;
         try l.report(l.starts[i], .float_equality, "exact comparison with a float literal", "");
+    }
+
+    // ---- int-float-arithmetic ----------------------------------------------
+
+    /// Record the numeric kind of names from their declarations: `name: T`
+    /// (parameters, typed locals and fields), `const name = <literal>;`, and
+    /// the captures of range loops (`for (0..n) |k|`). Other declarations
+    /// and captures record the name as unknown, so a name declared with
+    /// different kinds anywhere in the file is unknown.
+    fn collectNumberKinds(l: *Linter) !void {
+        for (l.tags, 0..) |tag, i| {
+            switch (tag) {
+                .identifier => if (i + 2 < l.tags.len and l.tags[i + 1] == .colon and l.tags[i + 2] == .identifier and
+                    (i == 0 or l.tags[i - 1] != .period))
+                {
+                    try l.recordKind(i, typeKind(l.text(@intCast(i + 2))));
+                },
+                .keyword_const, .keyword_var => if (i + 4 < l.tags.len and l.tags[i + 1] == .identifier and l.tags[i + 2] == .equal) {
+                    const lit = if (l.tags[i + 3] == .minus) i + 4 else i + 3;
+                    const literal = tag == .keyword_const and lit + 1 < l.tags.len and
+                        l.tags[lit] == .number_literal and l.tags[lit + 1] == .semicolon;
+                    try l.recordKind(i + 1, if (literal) l.literalKind(lit) else .unknown);
+                },
+                .keyword_for => try l.recordRangeCaptures(i),
+                .r_paren => if (i + 1 < l.tags.len and l.tags[i + 1] == .pipe) {
+                    const open = l.matchingOpenParen(i);
+                    if (open == 0 or l.tags[open - 1] != .keyword_for) try l.recordCaptures(i + 2);
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Payload captures (`if (x) |v|`, `while (it.next()) |v|`) from token
+    /// `k` to the closing `|`: unknown.
+    fn recordCaptures(l: *Linter, k: usize) !void {
+        var j = k;
+        while (j < l.tags.len and l.tags[j] != .pipe) : (j += 1) {
+            if (l.tags[j] == .identifier) try l.recordKind(j, .unknown);
+        }
+    }
+
+    fn recordKind(l: *Linter, name_tok: usize, kind: NumKind) !void {
+        const name = l.text(@intCast(name_tok));
+        const entry = try l.kinds.getOrPut(l.gpa, name);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = kind;
+        } else if (entry.value_ptr.* != kind) {
+            entry.value_ptr.* = .unknown;
+        }
+    }
+
+    /// In `for (a, 0.., b) |x, k, y|`, the capture of each range is a usize.
+    fn recordRangeCaptures(l: *Linter, i: usize) !void {
+        if (i + 1 >= l.tags.len or l.tags[i + 1] != .l_paren) return;
+        const close = l.matchingParen(i + 1);
+        if (close + 1 >= l.tags.len or l.tags[close + 1] != .pipe) return;
+        // Which arguments are ranges.
+        var is_range: [16]bool = @splat(false);
+        var arg: usize = 0;
+        var depth: usize = 0;
+        for (l.tags[i + 2 .. close]) |t| {
+            switch (t) {
+                .l_paren, .l_bracket, .l_brace => depth += 1,
+                .r_paren, .r_bracket, .r_brace => depth -= 1,
+                .comma => if (depth == 0) {
+                    arg += 1;
+                },
+                .ellipsis2 => if (depth == 0 and arg < is_range.len) {
+                    is_range[arg] = true;
+                },
+                else => {},
+            }
+        }
+        // The captures, in the same order.
+        var cap: usize = 0;
+        var k = close + 2;
+        while (k < l.tags.len and l.tags[k] != .pipe) : (k += 1) {
+            switch (l.tags[k]) {
+                .comma => cap += 1,
+                .identifier => try l.recordKind(k, if (cap < is_range.len and is_range[cap]) .runtime_int else .unknown),
+                else => {},
+            }
+        }
+    }
+
+    fn typeKind(t: []const u8) NumKind {
+        if (std.mem.eql(u8, t, "comptime_int")) return .comptime_int;
+        if (std.mem.eql(u8, t, "comptime_float")) return .comptime_float;
+        if (std.mem.eql(u8, t, "usize") or std.mem.eql(u8, t, "isize") or std.mem.startsWith(u8, t, "c_")) {
+            return if (std.mem.eql(u8, t, "c_longdouble")) .runtime_float else .runtime_int;
+        }
+        if (t.len >= 2 and (t[0] == 'u' or t[0] == 'i' or t[0] == 'f')) {
+            for (t[1..]) |ch| {
+                if (!std.ascii.isDigit(ch)) return .unknown;
+            }
+            return if (t[0] == 'f') .runtime_float else .runtime_int;
+        }
+        return .unknown;
+    }
+
+    fn literalKind(l: *const Linter, tok: usize) NumKind {
+        return if (l.isFloatLiteral(tok)) .comptime_float else .comptime_int;
+    }
+
+    fn builtinKind(l: *const Linter, b: usize) NumKind {
+        const name = l.text(@intCast(b));
+        if (std.mem.eql(u8, name, "@as")) {
+            if (b + 3 < l.tags.len and l.tags[b + 2] == .identifier and l.tags[b + 3] == .comma) {
+                return typeKind(l.text(@intCast(b + 2)));
+            }
+            return .unknown;
+        }
+        for (int_builtins) |n| if (std.mem.eql(u8, name, n)) return .runtime_int;
+        for (comptime_int_builtins) |n| if (std.mem.eql(u8, name, n)) return .comptime_int;
+        for (float_builtins) |n| if (std.mem.eql(u8, name, n)) return .runtime_float;
+        return .unknown;
+    }
+
+    /// The kind of the field chain ending at `e` (`x.len`, `std.math.pi`).
+    fn chainKind(l: *const Linter, e: usize) NumKind {
+        const name = l.text(@intCast(e));
+        if (std.mem.eql(u8, name, "len")) return .runtime_int;
+        if (e >= 4 and l.isPath(e - 4, &.{ "std", "math", name })) {
+            for (math_float_constants) |c| if (std.mem.eql(u8, name, c)) return .comptime_float;
+        }
+        return .unknown;
+    }
+
+    fn nameKind(l: *const Linter, tok: usize) NumKind {
+        return l.kinds.get(l.text(@intCast(tok))) orelse .unknown;
+    }
+
+    /// The kind of the operand that ends at token `e`.
+    fn kindEndingAt(l: *const Linter, e: usize) NumKind {
+        return switch (l.tags[e]) {
+            .number_literal => l.literalKind(e),
+            .identifier => if (e > 0 and l.tags[e - 1] == .period) l.chainKind(e) else l.nameKind(e),
+            .r_paren => blk: {
+                const open = l.matchingOpenParen(e);
+                break :blk if (open > 0 and l.tags[open - 1] == .builtin) l.builtinKind(open - 1) else .unknown;
+            },
+            else => .unknown,
+        };
+    }
+
+    /// The kind of the operand that starts at token `s`.
+    fn kindStartingAt(l: *const Linter, s: usize) NumKind {
+        if (s >= l.tags.len) return .unknown;
+        switch (l.tags[s]) {
+            .number_literal => return l.literalKind(s),
+            .builtin => {
+                if (s + 1 >= l.tags.len or l.tags[s + 1] != .l_paren) return .unknown;
+                const close = l.matchingParen(s + 1);
+                if (close + 1 < l.tags.len and (l.tags[close + 1] == .period or l.tags[close + 1] == .l_bracket)) return .unknown;
+                return l.builtinKind(s);
+            },
+            .identifier => {
+                var k = s;
+                while (k + 2 < l.tags.len and l.tags[k + 1] == .period and l.tags[k + 2] == .identifier) k += 2;
+                if (k + 1 < l.tags.len) {
+                    switch (l.tags[k + 1]) {
+                        .l_paren, .l_bracket, .period_asterisk, .period => return .unknown,
+                        else => {},
+                    }
+                }
+                return if (k == s) l.nameKind(s) else l.chainKind(k);
+            },
+            else => return .unknown,
+        }
+    }
+
+    /// Index of the `(` matching the `)` at `close`.
+    fn matchingOpenParen(l: *const Linter, close: usize) usize {
+        var depth: usize = 0;
+        var k = close;
+        while (true) : (k -= 1) {
+            switch (l.tags[k]) {
+                .r_paren => depth += 1,
+                .l_paren => {
+                    depth -= 1;
+                    if (depth == 0) return k;
+                },
+                else => {},
+            }
+            if (k == 0) return 0;
+        }
+    }
+
+    /// Whether the operator at `i` is binary: an operand ends just before it.
+    fn isBinaryOperator(l: *const Linter, i: usize) bool {
+        if (i == 0) return false;
+        return switch (l.tags[i - 1]) {
+            .identifier, .number_literal, .r_paren, .r_bracket => true,
+            else => false,
+        };
+    }
+
+    /// The last token of the operand starting at `s`, including postfix
+    /// field access, calls, indexing and dereference.
+    fn operandEnd(l: *const Linter, s: usize) usize {
+        var end = switch (l.tags[s]) {
+            .number_literal, .identifier => s,
+            .builtin => if (s + 1 < l.tags.len and l.tags[s + 1] == .l_paren) l.matchingParen(s + 1) else s,
+            .l_paren => l.matchingParen(s),
+            else => return s,
+        };
+        while (end + 1 < l.tags.len) {
+            switch (l.tags[end + 1]) {
+                .period => if (end + 2 < l.tags.len and l.tags[end + 2] == .identifier) {
+                    end += 2;
+                } else return end,
+                .l_paren => end = l.matchingParen(end + 1),
+                .l_bracket => end = l.matchingBracket(end + 1),
+                .period_asterisk, .question_mark => end += 1,
+                else => return end,
+            }
+        }
+        return end;
+    }
+
+    /// The first token of the operand ending at `e`.
+    fn operandStart(l: *const Linter, e: usize) usize {
+        var k = e;
+        while (true) {
+            switch (l.tags[k]) {
+                .identifier => if (k >= 2 and l.tags[k - 1] == .period and l.tags[k - 2] != .period) {
+                    k -= 2;
+                } else return k,
+                .r_paren => {
+                    const open = l.matchingOpenParen(k);
+                    if (open == 0) return 0;
+                    switch (l.tags[open - 1]) {
+                        .builtin => return open - 1,
+                        .identifier, .r_paren, .r_bracket => k = open - 1,
+                        else => return open,
+                    }
+                },
+                .r_bracket => k = l.matchingOpenBracket(k) -| 1,
+                .period_asterisk, .question_mark => k -|= 1,
+                else => return k,
+            }
+            if (k == 0) return 0;
+        }
+    }
+
+    fn isMulOp(tag: std.zig.Token.Tag) bool {
+        return tag == .asterisk or tag == .slash or tag == .percent;
+    }
+
+    /// The kind of the product (factors joined by `*`, `/`, `%`) that ends
+    /// at token `e`.
+    fn productKindEndingAt(l: *const Linter, e: usize) NumKind {
+        var kind = l.kindEndingAt(e);
+        var start = l.operandStart(e);
+        while (start >= 2 and isMulOp(l.tags[start - 1]) and l.isBinaryOperator(start - 1)) {
+            kind = combine(kind, l.kindEndingAt(start - 2));
+            start = l.operandStart(start - 2);
+        }
+        return kind;
+    }
+
+    /// The kind and last token of the product that starts at token `s`.
+    fn productStartingAt(l: *const Linter, s: usize) struct { kind: NumKind, end: usize } {
+        if (s >= l.tags.len) return .{ .kind = .unknown, .end = s };
+        var kind = l.kindStartingAt(s);
+        var end = l.operandEnd(s);
+        while (end + 2 < l.tags.len and isMulOp(l.tags[end + 1])) {
+            const next = if (l.tags[end + 2] == .minus) end + 3 else end + 2;
+            if (next >= l.tags.len) break;
+            kind = combine(kind, l.kindStartingAt(next));
+            end = l.operandEnd(next);
+        }
+        return .{ .kind = kind, .end = end };
+    }
+
+    fn isFloatKind(k: NumKind) bool {
+        return k == .comptime_float or k == .runtime_float;
+    }
+
+    /// The kind of `a op b` for an arithmetic `op`. With one side unknown,
+    /// a float or runtime-integer other side decides it (any other result
+    /// would itself be a compile error); a comptime integer does not.
+    fn combine(a: NumKind, b: NumKind) NumKind {
+        if (a == .unknown or b == .unknown) {
+            const known = if (a == .unknown) b else a;
+            return switch (known) {
+                .comptime_float, .runtime_float => .runtime_float,
+                .runtime_int => .runtime_int,
+                .comptime_int, .unknown => .unknown,
+            };
+        }
+        if (isFloatKind(a) or isFloatKind(b)) {
+            const comptime_only = a != .runtime_float and b != .runtime_float and a != .runtime_int and b != .runtime_int;
+            return if (comptime_only) .comptime_float else .runtime_float;
+        }
+        return if (a == .runtime_int or b == .runtime_int) .runtime_int else .comptime_int;
+    }
+
+    /// The operands of the arithmetic operator at `i`, by precedence.
+    fn operandKinds(l: *const Linter, i: usize) [2]NumKind {
+        const rs = if (i + 1 < l.tags.len and l.tags[i + 1] == .minus) i + 2 else i + 1;
+        switch (l.tags[i]) {
+            .asterisk, .slash, .percent => return .{ l.productKindEndingAt(i - 1), l.kindStartingAt(rs) },
+            .plus, .minus => return .{ l.productKindEndingAt(i - 1), l.productStartingAt(rs).kind },
+            else => {
+                // Compound assignment: the right side only when it is one
+                // product that ends the expression.
+                const right = l.productStartingAt(rs);
+                const ends = right.end + 1 < l.tags.len and switch (l.tags[right.end + 1]) {
+                    .semicolon, .comma, .r_paren, .r_brace => true,
+                    else => false,
+                };
+                return .{ l.kindEndingAt(i - 1), if (ends) right.kind else .unknown };
+            },
+        }
+    }
+
+    /// `10.0 * x.len`, `n / 2.0` with `n: usize`, `2.0 * std.math.pi / m`
+    /// with `const m = 64;`, `acc += k` with `acc: f64` and `k` a range index.
+    fn checkIntFloat(l: *Linter, i: usize) !void {
+        const k = l.operandKinds(i);
+        const division = switch (l.tags[i]) {
+            .slash, .percent, .slash_equal, .percent_equal => true,
+            else => false,
+        };
+        const runtime_mix = (k[0] == .runtime_int and isFloatKind(k[1])) or (k[1] == .runtime_int and isFloatKind(k[0]));
+        const comptime_div = division and ((k[0] == .comptime_float and k[1] == .comptime_int) or
+            (k[0] == .comptime_int and k[1] == .comptime_float));
+        if (runtime_mix) {
+            try l.report(l.starts[i], .int_float_arithmetic, "integer and float in one operation: convert with @floatFromInt or @as(f64, ...)", "");
+        } else if (comptime_div) {
+            try l.report(l.starts[i], .int_float_arithmetic, "comptime float divided by an integer constant: Zig rejects a non-zero remainder; write the constant as a float", "");
+        }
     }
 
     /// `const x = try a.alloc(...);` must be followed by a `defer` or
@@ -634,6 +996,39 @@ const Linter = struct {
             }
         }
         return l.tags.len - 1;
+    }
+
+    /// Index of the `]` closing the `[` at `open` (or the last token).
+    fn matchingBracket(l: *const Linter, open: usize) usize {
+        var depth: usize = 0;
+        for (l.tags[open..], open..) |tag, k| {
+            switch (tag) {
+                .l_bracket => depth += 1,
+                .r_bracket => {
+                    depth -= 1;
+                    if (depth == 0) return k;
+                },
+                else => {},
+            }
+        }
+        return l.tags.len - 1;
+    }
+
+    /// Index of the `[` matching the `]` at `close` (or 0).
+    fn matchingOpenBracket(l: *const Linter, close: usize) usize {
+        var depth: usize = 0;
+        var k = close;
+        while (true) : (k -= 1) {
+            switch (l.tags[k]) {
+                .r_bracket => depth += 1,
+                .l_bracket => {
+                    depth -= 1;
+                    if (depth == 0) return k;
+                },
+                else => {},
+            }
+            if (k == 0) return 0;
+        }
     }
 
     fn countAlgebraCalls(l: *const Linter, from: usize, to: usize) usize {
@@ -923,6 +1318,35 @@ test "float equality against literals; exact zero is allowed" {
         \\    return x == 1.5 or 2e3 != y or x == -0.25 or x == 0 or x == 0.0 or y == 3;
         \\}
     , &.{ .float_equality, .float_equality, .float_equality });
+}
+
+test "integers and floats in one operation" {
+    try expectRules(
+        \\fn f(s: []const f64, n: usize, x: f64) f64 {
+        \\    const m = 64;
+        \\    var acc: f64 = 0;
+        \\    acc += 10.0 * s.len;
+        \\    acc += 2.0 * std.math.pi / m;
+        \\    acc += x / n;
+        \\    for (s, 0..) |v, k| acc += v * 1.5 + k;
+        \\    acc += @intCast(n) * 0.5;
+        \\    return acc;
+        \\}
+    , &.{ .int_float_arithmetic, .int_float_arithmetic, .int_float_arithmetic, .int_float_arithmetic, .int_float_arithmetic });
+}
+
+test "conversions, comptime products and unknown operands pass" {
+    try expectRules(
+        \\fn f(s: []const f64, n: usize, x: f64, p: *const f64) f64 {
+        \\    const m = 64;
+        \\    const nf: f64 = @floatFromInt(n);
+        \\    var acc: f64 = 2.0 * m + x / 2 + p.* * 2.0 + x * 2.0 / m;
+        \\    acc += 2.0 * std.math.pi / @as(f64, m) + nf * 0.5 + s[0] * 1.5;
+        \\    acc += @as(f64, @floatFromInt(s.len)) * 0.5 + x * std.math.pi / 2.0;
+        \\    for (s) |v| acc += v * 1.5;
+        \\    return acc;
+        \\}
+    , &.{});
 }
 
 test "allocations need cleanup before the next try" {
