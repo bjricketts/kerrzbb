@@ -682,7 +682,7 @@ test "rings land on their radius and integrate to the image area" {
                 try testing.expectApproxEqRel(r, smp.r, 1e-9);
                 sum += smp.jac;
             }
-            area_rings += r * log_span * 0.5 * wi * sum * (2.0 * std.math.pi / m);
+            area_rings += r * log_span * 0.5 * wi * sum * (2.0 * std.math.pi / @as(f64, m));
         }
         try testing.expectApproxEqRel(area_image, area_rings, 1e-7);
     }
