@@ -144,6 +144,24 @@ pub fn build(b: *std.Build) void {
     const ring_bench_step = b.step("ring-benchmark", "Time the disc-integration schemes with real rays (see validation/ring_benchmark.py)");
     ring_bench_step.dependOn(&run_ring_bench.step);
 
+    // Ray tracing for the figures of the image-plane integration appendix
+    // (installed, so the plotting scripts can call it directly).
+    const appendix_figures = b.addExecutable(.{
+        .name = "appendix-figures",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("validation/appendix_figures.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kerrzbb", .module = mod }},
+        }),
+    });
+    const appendix_install = b.addInstallArtifact(appendix_figures, .{});
+    const run_appendix = b.addRunArtifact(appendix_figures);
+    if (b.args) |args| run_appendix.addArgs(args);
+    const appendix_step = b.step("appendix-figures", "Build (and with arguments, run) the ray tracing for the image-plane appendix figures");
+    appendix_step.dependOn(&appendix_install.step);
+    if (b.args != null) appendix_step.dependOn(&run_appendix.step);
+
     // Line kernels from the ring benchmark's rings; src/rings.zig alone, no kerrz.
     const ring_kernel = b.addExecutable(.{
         .name = "ring-kernel",
