@@ -29,8 +29,9 @@
 //!
 //! Threads: a `ChebRings` is read-only once built, and every function taking
 //! `*const ChebRings` may run on it concurrently; a `Ring` is scratch for one
-//! thread. The kernels split their work over threads that each own a `Ring`
-//! and a buffer allocated before the threads start, so no thread allocates;
+//! thread. The kernels run on a `Pool` of threads kept alive between calls,
+//! split their work over workers that each own a `Ring` and a buffer
+//! allocated before the workers start, so no worker allocates;
 //! threads take levels or rings one at a time from a shared counter, and
 //! each writes only the entries of the result for the items it took. Every level (panels)
 //! or ring (rings at given radii) is computed from the same state whichever
@@ -805,59 +806,60 @@ const Slots = struct {
     }
 };
 
-/// The number of threads the kernels use for `n_threads` (0: one per CPU).
-pub fn threadCount(n_threads: usize) usize {
-    return parallel.resolve(n_threads);
+/// The thread pool the kernels run on (see `parallel.Pool`): create one
+/// with `Pool.create` and reuse it across calls; a pool of one thread runs
+/// the kernels on the caller.
+pub const Pool = parallel.Pool;
+
+/// Workers that get scratch for `count` items on `pool`: no more than there
+/// are items.
+fn workerCount(pool: *const Pool, count: usize) usize {
+    return @max(1, @min(pool.size(), count));
 }
 
-/// Workers for `count` items on `n_threads` threads (0: one per CPU).
-fn workerCount(n_threads: usize, count: usize) usize {
-    return @max(1, @min(threadCount(n_threads), count));
-}
-
-/// Run `ctx.item(k, j)` for every item j < count, on `n_workers` threads
-/// numbered k. Items are handed out one at a time from a shared counter, so a
-/// thread on a slower core, or one that started late, takes fewer items.
-/// The counter only picks which thread does an item; joining the threads
-/// makes every item's writes visible to the caller.
-fn runWorkers(n_workers: usize, count: usize, ctx: anytype) void {
+/// Run `ctx.item(k, j)` for every item j < count on the pool's workers k <
+/// n_workers (the others have no scratch and take nothing). Items are handed
+/// out one at a time from a shared counter, so a thread on a slower core, or
+/// one that woke late, takes fewer items. The counter only picks which
+/// worker does an item; `Pool.run` makes every item's writes visible to the
+/// caller.
+fn runWorkers(pool: *Pool, n_workers: usize, count: usize, ctx: anytype) void {
     var next = std.atomic.Value(usize).init(0);
     const Shared = struct {
         ctx: @TypeOf(ctx),
         next: *std.atomic.Value(usize),
         count: usize,
+        n_workers: usize,
 
-        fn run(c: @This(), start: usize, end: usize) error{}!void {
-            for (start..end) |k| {
-                while (true) {
-                    const j = c.next.fetchAdd(1, .monotonic);
-                    if (j >= c.count) break;
-                    c.ctx.item(k, j);
-                }
+        fn work(c: @This(), k: usize) void {
+            if (k >= c.n_workers) return;
+            while (true) {
+                const j = c.next.fetchAdd(1, .monotonic);
+                if (j >= c.count) break;
+                c.ctx.item(k, j);
             }
         }
     };
-    const shared: Shared = .{ .ctx = ctx, .next = &next, .count = count };
-    parallel.forRange(error{}, n_workers, n_workers, shared, Shared.run) catch |e| switch (e) {};
+    pool.run(Shared{ .ctx = ctx, .next = &next, .count = count, .n_workers = n_workers }, Shared.work);
 }
 
 /// int G_l(r) dr from r_in to r_out for each level l into `out`, on panels
-/// split at the level's kink radii with n Gauss nodes per panel, on up to
-/// `n_threads` threads (0: one per CPU). On a panel where the level is below
+/// split at the level's kink radii with n Gauss nodes per panel, on the
+/// threads of `pool`. On a panel where the level is below
 /// g_min or above g_max (checked at its middle), G is 0 or int W dphi, which
 /// needs no ring.
-pub fn kernelPanels(allocator: std.mem.Allocator, cr: *const ChebRings, levels: []const f64, n: usize, n_threads: usize, out: []f64) Error!void {
+pub fn kernelPanels(allocator: std.mem.Allocator, cr: *const ChebRings, levels: []const f64, n: usize, pool: *Pool, out: []f64) Error!void {
     std.debug.assert(levels.len == out.len);
     if (levels.len == 0) return;
     var rule = try PanelRule.init(allocator, n);
     defer rule.deinit(allocator);
-    const n_workers = workerCount(n_threads, levels.len);
+    const n_workers = workerCount(pool, levels.len);
     var slots = try Slots.init(allocator, n_workers, cr.nf, cr.scan_len, cr.n);
     defer slots.deinit(allocator);
     const stride = maxKinks(cr) + 2;
     const breaks = try allocator.alloc(f64, n_workers * stride);
     defer allocator.free(breaks);
-    runWorkers(n_workers, levels.len, PanelWork{ .cr = cr, .rule = rule, .levels = levels, .out = out, .slots = slots.slots, .breaks = breaks, .stride = stride });
+    runWorkers(pool, n_workers, levels.len, PanelWork{ .cr = cr, .rule = rule, .levels = levels, .out = out, .slots = slots.slots, .breaks = breaks, .stride = stride });
 }
 
 const PanelWork = struct {
@@ -909,21 +911,21 @@ fn panel(cr: *const ChebRings, ring: *Ring, rule: PanelRule, level: f64, a: f64,
 /// sum_k weights_k G(radius_k; l) for each level l into `out`, for rings
 /// given directly by their samples (row-major, weights.len rows of M samples
 /// of g and of W), such as rings at Gauss-Legendre radii with weights dr, on
-/// up to `n_threads` threads (0: one per CPU). The threads fill G per ring
-/// and level; the sums over rings then run in ring order.
-pub fn kernelRings(allocator: std.mem.Allocator, g: []const f64, w: []const f64, weights: []const f64, levels: []const f64, n_threads: usize, out: []f64) Error!void {
+/// the threads of `pool`. The threads fill G per ring and level; the sums
+/// over rings then run in ring order.
+pub fn kernelRings(allocator: std.mem.Allocator, g: []const f64, w: []const f64, weights: []const f64, levels: []const f64, pool: *Pool, out: []f64) Error!void {
     std.debug.assert(levels.len == out.len);
     const n = weights.len;
     if (n == 0 or g.len != w.len or g.len % n != 0 or g.len / n < 4) return error.TooFewSamples;
     const m = g.len / n;
     var tr = try Transform.init(allocator, m);
     defer tr.deinit(allocator);
-    const n_workers = workerCount(n_threads, n);
+    const n_workers = workerCount(pool, n);
     var slots = try Slots.init(allocator, n_workers, m / 2 + 1, scan_factor * m, 1);
     defer slots.deinit(allocator);
     const rows = try allocator.alloc(f64, n * levels.len);
     defer allocator.free(rows);
-    runWorkers(n_workers, n, RingWork{ .tr = &tr, .g = g, .w = w, .m = m, .levels = levels, .rows = rows, .slots = slots.slots });
+    runWorkers(pool, n_workers, n, RingWork{ .tr = &tr, .g = g, .w = w, .m = m, .levels = levels, .rows = rows, .slots = slots.slots });
     @memset(out, 0);
     for (weights, 0..) |wt, k| {
         for (out, rows[k * levels.len ..][0..levels.len]) |*o, value| o.* += wt * value;
@@ -1110,7 +1112,9 @@ test "the radial kernel matches the analytic kernel" {
     defer cr.deinit(testing.allocator);
     const levels = [_]f64{ 0.45, 0.55, 0.65, 0.8, 0.95, 1.2, 1.5, 1.9 };
     var out: [levels.len]f64 = @splat(0);
-    try kernelPanels(testing.allocator, &cr, &levels, 32, 1, &out);
+    const pool = try Pool.create(testing.allocator, 1);
+    defer pool.destroy(testing.allocator);
+    try kernelPanels(testing.allocator, &cr, &levels, 32, pool, &out);
     for (levels, out) |level, k| {
         try testing.expectApproxEqRel(analyticKernel(&cr, level), k, 1e-11);
     }
@@ -1132,7 +1136,9 @@ test "rings given by their samples bin like interpolated ones at the nodes" {
     }
     const levels = [_]f64{ 0.5, 0.7, 0.9, 1.3 };
     var out: [levels.len]f64 = @splat(0);
-    try kernelRings(testing.allocator, &g, &w, &weights, &levels, 1, &out);
+    const pool = try Pool.create(testing.allocator, 1);
+    defer pool.destroy(testing.allocator);
+    try kernelRings(testing.allocator, &g, &w, &weights, &levels, pool, &out);
     for (levels, out) |level, k| {
         var want: f64 = 0;
         for (radii, weights) |r, wt| want += wt * Analytic.measure(cr.coordinate(r), level);
@@ -1145,14 +1151,7 @@ test "the kernels are bitwise independent of the number of threads" {
     defer cr.deinit(testing.allocator);
     var levels: [53]f64 = @splat(0);
     for (&levels, 0..) |*l, j| l.* = 0.4 + 1.6 * @as(f64, @floatFromInt(j)) / @as(f64, levels.len - 1);
-    var serial: [levels.len]f64 = @splat(0);
-    var threaded: [levels.len]f64 = @splat(0);
-    try kernelPanels(testing.allocator, &cr, &levels, 16, 1, &serial);
-    for ([_]usize{ 2, 3, 8, 64 }) |n_threads| {
-        try kernelPanels(testing.allocator, &cr, &levels, 16, n_threads, &threaded);
-        try testing.expectEqualSlices(f64, &serial, &threaded);
-    }
-    // The node rings as rings given by their samples.
+    // The node rings, also as rings given by their samples.
     const nodes = Analytic.n * Analytic.m;
     var g: [nodes]f64 = @splat(0);
     var w: [nodes]f64 = @splat(0);
@@ -1166,10 +1165,25 @@ test "the kernels are bitwise independent of the number of threads" {
             w[Analytic.m * k + j] = 1 + 0.3 * @cos(phi) * t;
         }
     }
-    try kernelRings(testing.allocator, &g, &w, &weights, &levels, 1, &serial);
+    var panels: [levels.len]f64 = @splat(0);
+    var sampled: [levels.len]f64 = @splat(0);
+    {
+        const one = try Pool.create(testing.allocator, 1);
+        defer one.destroy(testing.allocator);
+        try kernelPanels(testing.allocator, &cr, &levels, 16, one, &panels);
+        try kernelRings(testing.allocator, &g, &w, &weights, &levels, one, &sampled);
+    }
+    var out: [levels.len]f64 = @splat(0);
     for ([_]usize{ 2, 3, 8, 64 }) |n_threads| {
-        try kernelRings(testing.allocator, &g, &w, &weights, &levels, n_threads, &threaded);
-        try testing.expectEqualSlices(f64, &serial, &threaded);
+        const pool = try Pool.create(testing.allocator, n_threads);
+        defer pool.destroy(testing.allocator);
+        // Several calls on each pool: its threads are reused between them.
+        for (0..3) |_| {
+            try kernelPanels(testing.allocator, &cr, &levels, 16, pool, &out);
+            try testing.expectEqualSlices(f64, &panels, &out);
+            try kernelRings(testing.allocator, &g, &w, &weights, &levels, pool, &out);
+            try testing.expectEqualSlices(f64, &sampled, &out);
+        }
     }
 }
 

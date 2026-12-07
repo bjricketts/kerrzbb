@@ -17,8 +17,9 @@
 //! same way. Options:
 //! `--q Q` (emissivity index, default 3) and `--bins N` (default 120), which
 //! must match stage 2's, and `--threads N` (default 0, one per CPU): each
-//! kernel is also timed on N threads, and must equal the one-thread kernel
-//! bit for bit. `--threads 1` times one thread only.
+//! kernel is also timed on a pool of N threads, made once at the start and
+//! reused, and must equal the one-thread kernel bit for bit. `--threads 1`
+//! times one thread only.
 
 const std = @import("std");
 const rings = @import("rings");
@@ -116,11 +117,11 @@ const RingSet = struct {
     }
 };
 
-/// The kernel at every level from a ring set on `n_threads` threads, best of
+/// The kernel at every level from a ring set on `pool`, best of
 /// `n_reps` timings: Chebyshev rings (panel_n > 0) built and integrated with
 /// panel_n nodes per panel, or rings at quadrature radii (panel_n = 0) summed
 /// with their weights. The caller owns the kernel.
-fn timedKernel(allocator: std.mem.Allocator, set: RingSet, levels: []const f64, panel_n: usize, n_threads: usize, n_reps: usize) !struct { kernel: []f64, t: f64 } {
+fn timedKernel(allocator: std.mem.Allocator, set: RingSet, levels: []const f64, panel_n: usize, pool: *rings.Pool, n_reps: usize) !struct { kernel: []f64, t: f64 } {
     const kernel = try allocator.alloc(f64, levels.len);
     errdefer allocator.free(kernel);
     if (panel_n == 0 and set.extra.len != set.radii.len) return error.BadRingFile;
@@ -128,16 +129,36 @@ fn timedKernel(allocator: std.mem.Allocator, set: RingSet, levels: []const f64, 
     for (0..n_reps) |_| {
         var timer = try std.time.Timer.start();
         if (panel_n == 0) {
-            try rings.kernelRings(allocator, set.g, set.w, set.extra, levels, n_threads, kernel);
+            try rings.kernelRings(allocator, set.g, set.w, set.extra, levels, pool, kernel);
         } else {
             var cr = try rings.ChebRings.init(allocator, set.radii, set.g, set.w);
             defer cr.deinit(allocator);
-            try rings.kernelPanels(allocator, &cr, levels, panel_n, n_threads, kernel);
+            try rings.kernelPanels(allocator, &cr, levels, panel_n, pool, kernel);
         }
         best = @min(best, @as(f64, @floatFromInt(timer.read())) / 1e9);
     }
     return .{ .kernel = kernel, .t = best };
 }
+
+/// A pool of one thread, and the pool of `--threads` threads if more.
+const Pools = struct {
+    one: *rings.Pool,
+    many: ?*rings.Pool,
+
+    fn create(allocator: std.mem.Allocator, n_threads: usize) !Pools {
+        const one = try rings.Pool.create(allocator, 1);
+        errdefer one.destroy(allocator);
+        const many = try rings.Pool.create(allocator, n_threads);
+        if (many.size() > 1) return .{ .one = one, .many = many };
+        many.destroy(allocator);
+        return .{ .one = one, .many = null };
+    }
+
+    fn destroy(self: Pools, allocator: std.mem.Allocator) void {
+        self.one.destroy(allocator);
+        if (self.many) |p| p.destroy(allocator);
+    }
+};
 
 const Manifest = struct {
     w: *std.Io.Writer,
@@ -167,13 +188,13 @@ fn stem(name: []const u8) []const u8 {
     return if (std.mem.endsWith(u8, name, ".f64")) name[0 .. name.len - 4] else name;
 }
 
-fn runKernel(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, entry: std.json.ObjectMap, edges: []const f64, opts: Options, n: usize, n_reps: usize) !void {
+fn runKernel(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, entry: std.json.ObjectMap, edges: []const f64, opts: Options, pools: Pools, n: usize, n_reps: usize) !void {
     var set = try RingSet.load(allocator, dir, entry, opts.q);
     defer set.deinit(allocator);
-    const res = try timedKernel(allocator, set, edges, n, 1, n_reps);
+    const res = try timedKernel(allocator, set, edges, n, pools.one, n_reps);
     defer allocator.free(res.kernel);
-    const threads = rings.threadCount(opts.threads);
-    const par = if (threads > 1) try timedKernel(allocator, set, edges, n, threads, n_reps) else null;
+    const threads = if (pools.many) |p| p.size() else 1;
+    const par = if (pools.many) |p| try timedKernel(allocator, set, edges, n, p, n_reps) else null;
     defer if (par) |p| allocator.free(p.kernel);
     if (par) |p| if (!std.mem.eql(f64, p.kernel, res.kernel)) return error.ThreadedKernelDiffers;
     const par_s = if (par) |p| p.t else res.t;
@@ -192,7 +213,7 @@ fn runKernel(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, entr
     std.debug.print("i {d:4} {s:10} radii {d:3} M {d:4} n {d:3}  kernel {d:9.3} ms, {d} threads {d:9.3} ms\n", .{ incl, kind, nr, m, n, res.t * 1e3, threads, par_s * 1e3 });
 }
 
-fn runInclination(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, entries: []const std.json.Value, ref: std.json.ObjectMap, opts: Options) !void {
+fn runInclination(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest, entries: []const std.json.Value, ref: std.json.ObjectMap, opts: Options, pools: Pools) !void {
     const incl = number(ref.get("incl").?);
     var ref_set = try RingSet.load(allocator, dir, ref, opts.q);
     const edges = try binEdges(allocator, ref_set.g, opts.bins);
@@ -204,14 +225,14 @@ fn runInclination(allocator: std.mem.Allocator, dir: std.fs.Dir, man: *Manifest,
     defer allocator.free(edges_name);
     try writeF64(dir, edges_name, edges);
     try man.entry("{{\"kind\": \"edges\", \"incl\": {d}, \"file\": \"{s}\"}}", .{ incl, edges_name });
-    try runKernel(allocator, dir, man, ref, edges, opts, ref_panel_n, 1);
+    try runKernel(allocator, dir, man, ref, edges, opts, pools, ref_panel_n, 1);
     for (entries) |e| {
         const obj = e.object;
         if (number(obj.get("incl").?) != incl) continue;
         const kind = obj.get("kind").?.string;
-        if (std.mem.eql(u8, kind, "ring_gauss")) try runKernel(allocator, dir, man, obj, edges, opts, 0, reps);
+        if (std.mem.eql(u8, kind, "ring_gauss")) try runKernel(allocator, dir, man, obj, edges, opts, pools, 0, reps);
         if (!std.mem.eql(u8, kind, "ring_cheb")) continue;
-        for (panel_ns) |n| try runKernel(allocator, dir, man, obj, edges, opts, n, reps);
+        for (panel_ns) |n| try runKernel(allocator, dir, man, obj, edges, opts, pools, n, reps);
     }
 }
 
@@ -227,6 +248,8 @@ pub fn main() !void {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
     defer parsed.deinit();
     const entries = parsed.value.object.get("entries").?.array.items;
+    const pools = try Pools.create(allocator, opts.threads);
+    defer pools.destroy(allocator);
 
     const file = try dir.createFile("kernel_manifest.json", .{});
     defer file.close();
@@ -237,7 +260,7 @@ pub fn main() !void {
     var man: Manifest = .{ .w = w };
     for (entries) |e| {
         if (std.mem.eql(u8, e.object.get("kind").?.string, "ring_ref")) {
-            try runInclination(allocator, dir, &man, entries, e.object, opts);
+            try runInclination(allocator, dir, &man, entries, e.object, opts, pools);
         }
     }
     try w.writeAll("\n]}\n");

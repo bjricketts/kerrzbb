@@ -50,6 +50,125 @@ pub fn forRange(
     for (0..n) |k| try results[k];
 }
 
+/// A fixed set of threads kept alive between calls of `run`, so a call costs
+/// a wake-up instead of thread creation.
+///
+/// `run(ctx, func)` calls `func(ctx, k)` once for every worker k in
+/// [0, size()): worker 0 on the calling thread, the others on the pool's
+/// threads; it returns when all have returned. Everything written before
+/// `run` is visible to the workers, and everything they write is visible
+/// after it (the hand-over goes through the pool's mutex).
+///
+/// One `run` at a time uses the threads. A call made while another is in
+/// progress (from another thread, or from inside a worker) does not wait: it
+/// calls `func` for every worker in turn on its own thread, so it is correct
+/// whatever `func` does with k, only not parallel.
+pub const Pool = struct {
+    threads: []std.Thread,
+    /// Held for the whole of a parallel `run`.
+    busy: std.Thread.Mutex = .{},
+    /// Guards everything below.
+    mutex: std.Thread.Mutex = .{},
+    work: std.Thread.Condition = .{},
+    done: std.Thread.Condition = .{},
+    /// Counts runs; a worker runs the job once per new value.
+    generation: u64 = 0,
+    job: ?Job = null,
+    /// Pool threads still working on the current job.
+    pending: usize = 0,
+    stop: bool = false,
+
+    const Job = struct {
+        ctx: *const anyopaque,
+        func: *const fn (*const anyopaque, usize) void,
+    };
+
+    /// A pool of `resolve(n_threads)` workers (0: one per CPU): the calling
+    /// thread and that many minus one threads. The pool lives on the heap,
+    /// where its threads find it, until `destroy`.
+    pub fn create(allocator: std.mem.Allocator, n_threads: usize) !*Pool {
+        const self = try allocator.create(Pool);
+        errdefer allocator.destroy(self);
+        self.* = .{ .threads = &.{} };
+        const threads = try allocator.alloc(std.Thread, resolve(n_threads) - 1);
+        errdefer allocator.free(threads);
+        var spawned: usize = 0;
+        errdefer self.joinAll(threads[0..spawned]);
+        for (threads, 1..) |*t, k| {
+            t.* = try std.Thread.spawn(.{}, worker, .{ self, k });
+            spawned += 1;
+        }
+        self.threads = threads;
+        return self;
+    }
+
+    /// Stop and join the threads and free the pool; not while a `run` is in
+    /// progress.
+    pub fn destroy(self: *Pool, allocator: std.mem.Allocator) void {
+        self.joinAll(self.threads);
+        allocator.free(self.threads);
+        allocator.destroy(self);
+    }
+
+    fn joinAll(self: *Pool, threads: []std.Thread) void {
+        self.mutex.lock();
+        self.stop = true;
+        self.work.broadcast();
+        self.mutex.unlock();
+        for (threads) |t| t.join();
+    }
+
+    /// Number of workers: the pool's threads and the caller.
+    pub fn size(self: *const Pool) usize {
+        return self.threads.len + 1;
+    }
+
+    /// Call `func(ctx, k)` for every worker k (see the type's description).
+    pub fn run(self: *Pool, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize) void) void {
+        const Ctx = @TypeOf(ctx);
+        const Erased = struct {
+            fn call(p: *const anyopaque, k: usize) void {
+                func(@as(*const Ctx, @ptrCast(@alignCast(p))).*, k);
+            }
+        };
+        if (self.threads.len == 0 or !self.busy.tryLock()) {
+            for (0..self.size()) |k| func(ctx, k);
+            return;
+        }
+        defer self.busy.unlock();
+        self.mutex.lock();
+        self.job = .{ .ctx = &ctx, .func = Erased.call };
+        self.pending = self.threads.len;
+        self.generation += 1;
+        self.work.broadcast();
+        self.mutex.unlock();
+
+        func(ctx, 0);
+
+        self.mutex.lock();
+        while (self.pending != 0) self.done.wait(&self.mutex);
+        self.job = null;
+        self.mutex.unlock();
+    }
+
+    fn worker(self: *Pool, k: usize) void {
+        var seen: u64 = 0;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (true) {
+            while (self.generation == seen and !self.stop) self.work.wait(&self.mutex);
+            if (self.stop) return;
+            seen = self.generation;
+            const job = self.job.?;
+            self.mutex.unlock();
+            job.func(job.ctx, k);
+            self.mutex.lock();
+            self.pending -= 1;
+            if (self.pending == 0) self.done.signal();
+        }
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Tests
 
@@ -68,4 +187,85 @@ test "forRange covers the range once and propagates errors" {
     try forRange(error{Boom}, 7, hits.len, Ctx{ .hits = &hits, .fail_at = std.math.maxInt(usize) }, Ctx.f);
     for (hits) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
     try std.testing.expectError(error.Boom, forRange(error{Boom}, 4, hits.len, Ctx{ .hits = &hits, .fail_at = 900 }, Ctx.f));
+}
+
+test "a pool runs every worker once per run, many times over" {
+    const Ctx = struct {
+        hits: []std.atomic.Value(u32),
+        fn f(self: @This(), k: usize) void {
+            _ = self.hits[k].fetchAdd(1, .monotonic);
+        }
+    };
+    const pool = try Pool.create(std.testing.allocator, 6);
+    defer pool.destroy(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 6), pool.size());
+    var hits: [6]std.atomic.Value(u32) = @splat(.init(0));
+    for (0..2000) |_| pool.run(Ctx{ .hits = &hits }, Ctx.f);
+    for (hits) |h| try std.testing.expectEqual(@as(u32, 2000), h.load(.monotonic));
+}
+
+test "a pool's results are visible after run, without atomics" {
+    const Ctx = struct {
+        out: []u64,
+        round: u64,
+        fn f(self: @This(), k: usize) void {
+            self.out[k] = self.round * 100 + k;
+        }
+    };
+    const pool = try Pool.create(std.testing.allocator, 4);
+    defer pool.destroy(std.testing.allocator);
+    var out: [4]u64 = @splat(0);
+    for (1..500) |round| {
+        pool.run(Ctx{ .out = &out, .round = round }, Ctx.f);
+        for (out, 0..) |v, k| try std.testing.expectEqual(round * 100 + k, v);
+    }
+}
+
+test "a run inside a run, or from another thread, still covers every worker" {
+    const Inner = struct {
+        hits: []std.atomic.Value(u32),
+        fn f(self: @This(), k: usize) void {
+            _ = self.hits[k].fetchAdd(1, .monotonic);
+        }
+    };
+    const Outer = struct {
+        pool: *Pool,
+        hits: []std.atomic.Value(u32),
+        fn f(self: @This(), k: usize) void {
+            _ = k;
+            self.pool.run(Inner{ .hits = self.hits }, Inner.f);
+        }
+    };
+    const pool = try Pool.create(std.testing.allocator, 3);
+    defer pool.destroy(std.testing.allocator);
+    var hits: [3]std.atomic.Value(u32) = @splat(.init(0));
+    // Every outer worker runs the inner job over all three workers.
+    pool.run(Outer{ .pool = pool, .hits = &hits }, Outer.f);
+    for (hits) |h| try std.testing.expectEqual(@as(u32, 3), h.load(.monotonic));
+
+    const Caller = struct {
+        fn go(p: *Pool, h: []std.atomic.Value(u32)) void {
+            for (0..300) |_| p.run(Inner{ .hits = h }, Inner.f);
+        }
+    };
+    var other: [3]std.atomic.Value(u32) = @splat(.init(0));
+    const t = try std.Thread.spawn(.{}, Caller.go, .{ pool, @as([]std.atomic.Value(u32), &other) });
+    Caller.go(pool, &hits);
+    t.join();
+    for (hits) |h| try std.testing.expectEqual(@as(u32, 303), h.load(.monotonic));
+    for (other) |h| try std.testing.expectEqual(@as(u32, 300), h.load(.monotonic));
+}
+
+test "a pool of one runs on the caller" {
+    const Ctx = struct {
+        out: *usize,
+        fn f(self: @This(), k: usize) void {
+            self.out.* += k + 1;
+        }
+    };
+    const pool = try Pool.create(std.testing.allocator, 1);
+    defer pool.destroy(std.testing.allocator);
+    var out: usize = 0;
+    pool.run(Ctx{ .out = &out }, Ctx.f);
+    try std.testing.expectEqual(@as(usize, 1), out);
 }
